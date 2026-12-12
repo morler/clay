@@ -2,6 +2,7 @@
 #define CLAY_COMMANDS_CONTEXT_H
 
 #include "clay/clay.h"
+#include "clay/live_block.h"
 #include "clay/providers/openai.h"
 #include "clay/providers/openai_codex.h"
 #include "clay/providers/grok.h"
@@ -64,8 +65,6 @@ typedef struct {
   char *content;
   char *status;   /* "pending", "in_progress", "completed", "failed", or
                      "skipped" */
-  char *shown;    /* the status already on screen, so a redraw prints only
-                     the steps that actually moved. NULL until printed. */
   char *detail;   /* latest tool activity while this step is in progress */
 } ClayTodoItem;
 
@@ -75,7 +74,7 @@ typedef struct {
   char *title;      /* the model's own heading for the plan, or NULL */
   ClayArray todos;  /* ClayTodoItem */
   int rendered;     /* draw it in the transcript and the status row */
-  int header_shown; /* the heading row is already on screen */
+  ClayLiveBlock block;
 } ClayPlan;
 
 /* Approval categories, independent of the sandbox (namespace) axis: whether
@@ -304,13 +303,9 @@ typedef struct {
 int clay_commands_compact_subagent_history(ClayJson *messages, long billed_tokens,
                                            size_t accounted_messages,
                                            ClayArray *saved_results);
-/* Frees every step and empties the list in place, keeping the plan's title
-   and heading state so a todowrite update can replace the steps without
-   drawing the heading again. A rendered plan also clears its row. */
+/* Frees the steps, keeping the title and existing drawing for an update. */
 void clay_plan_clear_steps(ClayPlan *plan);
-/* Frees every item and empties `plan` in place, including its title and
-   heading state (keeping the array, ready for more steps). A rendered plan
-   also clears its row. */
+/* Settles the drawing and clears the title and steps, keeping the array. */
 void clay_plan_clear(ClayPlan *plan);
 /* Connects to every configured MCP server (src/commands/mcp.c) the first
    time it's called in this session; later calls are a no-op. Best-effort -

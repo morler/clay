@@ -364,6 +364,10 @@ ClayJson *subagent_tool(const ClayJson *arguments, void *userdata) {
     clay_array_init(&run->plan.todos, sizeof(ClayTodoItem));
   }
 
+  /* Workers can open prompts and expand reasoning, changing the cursor by
+     an unknown number of rows. Forget the drawing before handing it off. */
+  clay_live_block_settle(&commands->plan.block);
+
   /* All of them start at once: the wall clock is dominated by the model
      thinking, so branches that touch different files overlap almost
      perfectly. Their file writes serialize on the session's tool lock. */

@@ -45,6 +45,7 @@ void clay_cmd_resume(const char *args, void *user_data) {
         ClayChat *chat = clay_chat_load(summary->id);
         if (!chat) clay_sayc(CLAY_RED, "Could not load that chat.");
         else {
+            clay_plan_clear(&commands->plan);
             clay_chat_destroy(commands->chat);
             commands->chat = chat;
             clay_commands_reset_conversation(commands);

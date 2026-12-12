@@ -84,11 +84,12 @@ typedef enum {
     CLAY_STEP_FAILED,
     CLAY_STEP_SKIPPED
 } ClayStepState;
-void clay_plan_step(ClayStepState state, const char *text);
+void clay_plan_step(ClayStr *row, ClayStepState state, const char *text,
+                    const char *detail);
 
 /* The plan's heading: the model's own title (or a default) plus a
    "3/5 complete · 1 failed · 1 skipped" summary. */
-void clay_plan_header(const char *title, size_t done, size_t total,
+void clay_plan_header(ClayStr *row, const char *title, size_t done, size_t total,
                       size_t failed, size_t skipped);
 
 /* Prints a plain bullet item ("  · text"), for simple unordered lists. */

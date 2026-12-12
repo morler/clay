@@ -1,0 +1,15 @@
+pre-commit:
+  commands:
+    whitespace:
+      run: git diff --cached --check
+    tests:
+      # Checkpoint tests spawn Git in separate repositories. Do not pass
+      # the committing repository's index and other local settings to them.
+      run: git_vars=$(git rev-parse --local-env-vars) && unset $git_vars && make test test-pty
+
+pre-push:
+  commands:
+    fs-matrix:
+      run: make test-fs-matrix
+    thread-sanitizer:
+      run: make test-tsan

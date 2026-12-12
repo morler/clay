@@ -1267,8 +1267,13 @@ void clay_commands_record_request_usage(ClayCommands *commands,
       .context_budget = effective_context_token_budget(),
       .duration_ms = duration_ms,
   };
-  if (clay_chat_append_request_usage(commands->chat, &record) != 0)
+  if (clay_chat_append_request_usage(commands->chat, &record) != 0) {
+    /* stderr may share the terminal with the live plan. Only the main
+       request owns its cursor; subagents already run with the block settled. */
+    if (strcmp(record.kind, "main") == 0)
+      clay_live_block_settle(&commands->plan.block);
     fprintf(stderr, "clay: could not append request usage\n");
+  }
 }
 
 void clay_commands_set_tokens_below(ClayCommands *commands, long input_tokens,
@@ -2285,7 +2290,6 @@ void clay_plan_clear_steps(ClayPlan *plan) {
     ClayTodoItem *item = clay_array_get(&plan->todos, i);
     free(item->content);
     free(item->status);
-    free(item->shown);
     free(item->detail);
   }
   clay_array_clear(&plan->todos);
@@ -2295,10 +2299,9 @@ void clay_plan_clear_steps(ClayPlan *plan) {
 
 void clay_plan_clear(ClayPlan *plan) {
   clay_plan_clear_steps(plan);
-  /* A new plan gets a fresh heading, even if its title is the same. */
+  clay_live_block_settle(&plan->block);
   free(plan->title);
   plan->title = NULL;
-  plan->header_shown = 0;
 }
 
 void clay_commands_new_chat(ClayCommands *commands) {

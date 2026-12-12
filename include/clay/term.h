@@ -81,6 +81,7 @@ void clay_term_shell_quote(ClayStr *out, const char *value);
 void clay_term_setenv(const char *name, const char *value);
 
 int clay_term_width(void);
+int clay_term_height(void);
 
 /* Writes at most `columns` visible terminal cells from `text`, preserving
    complete UTF-8 characters and ANSI escape sequences. The return value is
@@ -89,7 +90,8 @@ int clay_term_width(void);
 size_t clay_term_write_clipped(const char *text, int columns);
 int clay_term_supports_color(
     void); /* terminal capability: isatty + not "dumb" */
-int clay_term_is_interactive(void); /* stdin and stdout are both a real tty */
+/* Both streams are a TTY, with VT output enabled on Windows. */
+int clay_term_is_interactive(void);
 /* Forces interactive terminal behavior off for one-shot/scripted runs,
    even when the process itself is attached to a tty. */
 void clay_term_set_noninteractive(int noninteractive);

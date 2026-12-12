@@ -809,6 +809,19 @@ int clay_term_width(void) {
 #endif
 }
 
+int clay_term_height(void) {
+#ifdef _WIN32
+  CONSOLE_SCREEN_BUFFER_INFO info;
+  if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info))
+    return info.srWindow.Bottom - info.srWindow.Top + 1;
+#else
+  struct winsize ws;
+  if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0)
+    return ws.ws_row;
+#endif
+  return 24;
+}
+
 int clay_term_supports_color(void) {
 #ifdef _WIN32
   return _isatty(_fileno(stdout));
@@ -824,7 +837,10 @@ int clay_term_is_interactive(void) {
   if (g_noninteractive)
     return 0;
 #ifdef _WIN32
-  return _isatty(_fileno(stdin)) && _isatty(_fileno(stdout));
+  DWORD mode;
+  return _isatty(_fileno(stdin)) && _isatty(_fileno(stdout)) &&
+         GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode) &&
+         (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING);
 #else
   return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
 #endif

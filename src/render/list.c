@@ -29,8 +29,13 @@ static void ensure_thinking(void) {
 }
 
 static void print_thinking_summary(double seconds) {
-    printf("  %sReasoning finished in %.1fs%s\n",
-           clay_color(CLAY_GRAY), seconds, clay_color(CLAY_RESET));
+    ClayStr row;
+    clay_str_init(&row);
+    clay_str_printf(&row, "  %sReasoning finished in %.1fs%s", clay_color(CLAY_GRAY),
+                    seconds, clay_color(CLAY_RESET));
+    clay_term_write_clipped(row.data, clay_term_width() - 1);
+    fputc('\n', stdout);
+    clay_str_free(&row);
 }
 
 static void print_prefix(void) {
@@ -299,7 +304,9 @@ void clay_thinking_begin(void) {
     g_thinking_streaming = 1;
     g_thinking_expanded = 0;
     if (!g_thinking_visible) return;
-    printf("  %sThinking:%s", clay_color(CLAY_GRAY), clay_color(CLAY_RESET));
+    fputs(clay_color(CLAY_GRAY), stdout);
+    clay_term_write_clipped("  Thinking:", clay_term_width() - 1);
+    fputs(clay_color(CLAY_RESET), stdout);
     fflush(stdout);
 }
 
@@ -388,21 +395,25 @@ void clay_list_step(int index, const char *verb, const char *target, const char 
     fputc('\n', stdout);
 }
 
-void clay_plan_header(const char *title, size_t done, size_t total,
-                      size_t failed, size_t skipped) {
-    if (!title || !*title) title = "Plan";
-    ClayStr summary;
-    clay_str_init(&summary);
-    clay_str_printf(&summary, "%zu/%zu complete", done, total);
-    if (failed) clay_str_printf(&summary, " \xc2\xb7 %zu failed", failed);
-    if (skipped) clay_str_printf(&summary, " \xc2\xb7 %zu skipped", skipped);
-    printf("  %s%s%s %s%s%s\n", clay_color(CLAY_BOLD), title,
-           clay_color(CLAY_RESET), clay_color(CLAY_GRAY), summary.data,
-           clay_color(CLAY_RESET));
-    clay_str_free(&summary);
+/* Model-supplied row text must not change the cursor or terminal style. */
+static void plan_text(ClayStr *row, const char *text) {
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++)
+        clay_str_push_char(row, *p < 0x20 || *p == 0x7f ? ' ' : (char)*p);
 }
 
-void clay_plan_step(ClayStepState state, const char *text) {
+void clay_plan_header(ClayStr *row, const char *title, size_t done, size_t total,
+                      size_t failed, size_t skipped) {
+    if (!title || !*title) title = "Plan";
+    clay_str_printf(row, "  %s%zu/%zu complete", clay_color(CLAY_GRAY), done, total);
+    if (failed) clay_str_printf(row, " · %zu failed", failed);
+    if (skipped) clay_str_printf(row, " · %zu skipped", skipped);
+    clay_str_printf(row, " · %s%s", clay_color(CLAY_RESET), clay_color(CLAY_BOLD));
+    plan_text(row, title);
+    clay_str_push(row, clay_color(CLAY_RESET));
+}
+
+void clay_plan_step(ClayStr *row, ClayStepState state, const char *text,
+                    const char *detail) {
     const char *icon, *icon_color, *text_color;
     switch (state) {
     case CLAY_STEP_DONE:
@@ -421,16 +432,14 @@ void clay_plan_step(ClayStepState state, const char *text) {
         icon = CLAY_ICON_DOT; icon_color = CLAY_GRAY; text_color = CLAY_GRAY;
         break;
     }
-    printf("  %s%s%s ", clay_color(icon_color), icon, clay_color(CLAY_RESET));
-    fputs(clay_color(text_color), stdout);
-    int room = clay_term_width() - 5;
-    if (room > 1 && (int)clay_utf8_width(text) > room) {
-        clay_term_write_clipped(text, room - 1);
-        fputs("\xe2\x80\xa6", stdout);
-    } else {
-        fputs(text, stdout);
+    clay_str_printf(row, "  %s%s%s %s", clay_color(icon_color), icon,
+                    clay_color(CLAY_RESET), clay_color(text_color));
+    plan_text(row, text);
+    if (state == CLAY_STEP_ACTIVE && detail && *detail) {
+        clay_str_printf(row, "%s · ", clay_color(CLAY_GRAY));
+        plan_text(row, detail);
     }
-    printf("%s\n", clay_color(CLAY_RESET));
+    clay_str_push(row, clay_color(CLAY_RESET));
 }
 
 void clay_list_bullet(const char *fmt, ...) {

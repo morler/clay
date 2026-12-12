@@ -28,6 +28,7 @@ struct ClayTask {
     pthread_t thread;
     pthread_mutex_t lock;
     int running;
+    int animated;
 };
 
 static double elapsed_seconds(const struct timespec *start) {
@@ -39,22 +40,30 @@ static double elapsed_seconds(const struct timespec *start) {
 static void render_line(const char *icon_color, const char *icon, const char *label, const char *suffix, int active) {
     pthread_mutex_lock(&g_render_lock);
     while (g_render_pause_depth > 0) pthread_cond_wait(&g_render_ready, &g_render_lock);
-    clay_term_clear_line();
-    /* One row per task: a label that wraps turns the live line into two and
-       the spinner then redraws over the wrong one. */
-    int room = clay_term_width() - 5 - (int)clay_utf8_width(icon);
-    if (suffix) room -= (int)clay_utf8_width(suffix) + 1;
-    printf("  %s%s%s %s", clay_color(icon_color), icon, clay_color(CLAY_RESET),
-           clay_color(CLAY_GRAY));
-    if (room > 1 && (int)clay_utf8_width(label) > room) {
-        clay_term_write_clipped(label, room - 1);
-        fputs("\xe2\x80\xa6", stdout);
+    int interactive = clay_term_is_interactive();
+    if (interactive) clay_term_clear_line();
+    /* Leave a spare column even when the suffix alone fills a narrow row. */
+    int room = clay_term_width() - 1;
+    int prefix = 3 + (int)clay_utf8_width(icon);
+    int extra = active + (suffix ? 1 + (int)clay_utf8_width(suffix) : 0);
+    if (prefix > room) {
+        clay_term_write_clipped("  ", room);
     } else {
-        fputs(label, stdout);
+        printf("  %s%s%s %s", clay_color(icon_color), icon,
+               clay_color(CLAY_RESET), clay_color(CLAY_GRAY));
+        int label_room = room - prefix - extra;
+        if (label_room > 0 && (int)clay_utf8_width(label) > label_room) {
+            clay_term_write_clipped(label, label_room - 1);
+            fputs("…", stdout);
+        } else if (label_room > 0) {
+            fputs(label, stdout);
+        }
+        fputs(clay_color(CLAY_RESET), stdout);
+        if (label_room >= 0) {
+            if (active) fputs("…", stdout);
+            if (suffix) printf(" %s", suffix);
+        }
     }
-    fputs(clay_color(CLAY_RESET), stdout);
-    if (active) fputs("\xe2\x80\xa6", stdout);
-    if (suffix) printf(" %s", suffix);
     g_line_open = active;
     fflush(stdout);
     pthread_mutex_unlock(&g_render_lock);
@@ -129,8 +138,9 @@ ClayTask *clay_task_start(const char *fmt, ...) {
     pthread_mutex_init(&task->lock, NULL);
     task->running = 1;
 
-    clay_term_hide_cursor();
-    pthread_create(&task->thread, NULL, spinner_loop, task);
+    task->animated = clay_term_is_interactive() &&
+                     pthread_create(&task->thread, NULL, spinner_loop, task) == 0;
+    if (task->animated) clay_term_hide_cursor();
     return task;
 }
 
@@ -153,7 +163,7 @@ static void finish(ClayTask *task, const char *icon_color, const char *icon, con
     pthread_mutex_lock(&task->lock);
     task->running = 0;
     pthread_mutex_unlock(&task->lock);
-    pthread_join(task->thread, NULL);
+    if (task->animated) pthread_join(task->thread, NULL);
 
     if (label) {
         clay_str_clear(&task->label);
@@ -170,7 +180,7 @@ static void finish(ClayTask *task, const char *icon_color, const char *icon, con
 
     render_line(icon_color, icon, task->label.data, suffix.data, 0);
     fputc('\n', stdout);
-    clay_term_show_cursor();
+    if (task->animated) clay_term_show_cursor();
 
     clay_str_free(&suffix);
     clay_str_free(&task->label);

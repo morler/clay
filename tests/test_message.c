@@ -249,9 +249,8 @@ static int count_text(const char *text, const char *needle) {
   return count;
 }
 
-/* The heading summarizes the whole plan once; later updates print only the
-   steps that moved, and the live row numbers the step by its position even
-   when failed/skipped steps come before it. */
+/* Appended updates summarize the latest state; below numbers the running
+   step by its position even when failed/skipped steps come before it. */
 static void test_plan_rendering(ClayCommands *commands) {
   int colors = clay_term_color_enabled();
   clay_term_set_color_enabled(0);
@@ -282,7 +281,7 @@ static void test_plan_rendering(ClayCommands *commands) {
                    "{\"content\":\"First\",\"status\":\"completed\"},"
                    "{\"content\":\"Second\",\"status\":\"in_progress\"}]}");
   char *update = capture_plan_output(commands, 0);
-  assert(!strstr(update, "Two steps"));
+  assert(strstr(update, "1/2 complete · Two steps"));
   assert(strstr(update, CLAY_ICON_CHECK " First"));
   assert(strstr(update, CLAY_ICON_ARROW " Second"));
   free(update);
@@ -294,7 +293,7 @@ static void test_plan_rendering(ClayCommands *commands) {
                    "{\"content\":\"Second\",\"status\":\"failed\"}]}");
   char *untitled = capture_plan_output(commands, 0);
   assert(plan->title && strcmp(plan->title, "Two steps") == 0);
-  assert(!strstr(untitled, "Plan"));
+  assert(strstr(untitled, "1/2 complete · 1 failed · Two steps"));
   assert(strstr(untitled, CLAY_ICON_CROSS " Second"));
   free(untitled);
   clay_plan_clear(plan);

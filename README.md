@@ -334,6 +334,11 @@ make test
 
 ## For contributors
 
+Install [Lefthook](https://lefthook.dev/) and run `lefthook install` from the
+repository root. The pre-commit hook checks staged whitespace and runs the
+unit and PTY tests; the pre-push hook runs the Linux file-tool matrix and
+ThreadSanitizer checks (Clang required).
+
 - [Architecture](ARCHITECTURE.md)
 - [Code style](CODESTYLE.md)
 - `scripts/repeat_report.py` reads saved chats and reports how often one turn

@@ -106,6 +106,8 @@ static void run_auto_test(ClayCommands *commands, ClayJson *result) {
   if (!clay_json_bool_value(clay_json_object_get(result, "ok")))
     return;
 
+  if (commands->auto_test_choice != CLAY_AUTO_TEST_DENIED)
+    clay_live_block_settle(&commands->plan.block);
   if (commands->auto_test_choice == CLAY_AUTO_TEST_UNASKED) {
     ClayStr question;
     clay_str_init(&question);
@@ -714,6 +716,7 @@ ClayJson *ask_user_tool(const ClayJson *arguments, void *userdata) {
                           "option, state the assumption you made, and "
                           "continue");
 
+  clay_live_block_settle(&commands->plan.block);
   clay_term_notify("Clay needs an answer", question);
   char *custom = NULL;
   int index = clay_app_choice(commands->app, question, choices, (int)count,
@@ -875,19 +878,19 @@ ClayJson *todowrite_tool(const ClayJson *arguments, void *userdata) {
                            "pending/in_progress/completed/failed/skipped"));
       return result;
     }
-    /* Same step text as before means the same step: keep what the screen
-       already shows for it, so only real movement gets printed. */
-    char *shown = NULL;
+    /* Only a step that stays running keeps its recent tool activity. */
     char *detail = NULL;
-    for (size_t j = 0; j < plan->todos.count; j++) {
-      ClayTodoItem *previous = clay_array_get(&plan->todos, j);
-      if (strcmp(previous->content, content) == 0) {
-        if (previous->shown) shown = strdup(previous->shown);
-        if (previous->detail) detail = strdup(previous->detail);
-        break;
+    if (strcmp(status, "in_progress") == 0) {
+      for (size_t j = 0; j < plan->todos.count; j++) {
+        const ClayTodoItem *previous = clay_array_get(&plan->todos, j);
+        if (previous->detail && strcmp(previous->status, "in_progress") == 0 &&
+            strcmp(previous->content, content) == 0) {
+          detail = strdup(previous->detail);
+          break;
+        }
       }
     }
-    ClayTodoItem item = {strdup(content), strdup(status), shown, detail};
+    ClayTodoItem item = {strdup(content), strdup(status), detail};
     clay_array_push_val(&items, &item);
   }
 
@@ -898,8 +901,6 @@ ClayJson *todowrite_tool(const ClayJson *arguments, void *userdata) {
     /* Nothing in a new plan was drawn yet, even if it reuses a step name. */
     for (size_t i = 0; i < items.count; i++) {
       ClayTodoItem *item = clay_array_get(&items, i);
-      free(item->shown);
-      item->shown = NULL;
       free(item->detail);
       item->detail = NULL;
     }
@@ -1048,6 +1049,8 @@ static void collapse_thinking(ClayConversationStream *stream) {
     stream->status_visible = 0;
   }
   clay_thinking_finish(stream->thinking_seconds);
+  if (clay_thinking_visible())
+    clay_live_block_advance(&stream->commands->plan.block, 1);
   stream->thinking_output_started = 0;
 }
 
@@ -1077,6 +1080,8 @@ static void finish_thinking(ClayConversationStream *stream) {
 static void on_reasoning(const char *text, void *userdata) {
   if (!text || !*text) return;
   ClayConversationStream *stream = userdata;
+  if (clay_thinking_visible() && strpbrk(text, "\x1b\b\v\f"))
+    clay_live_block_settle(&stream->commands->plan.block);
   if (!stream->thinking_active) {
     clock_gettime(CLOCK_MONOTONIC, &stream->thinking_started);
     stream->thinking_active = 1;
@@ -1121,6 +1126,7 @@ static void response_break_row(void *user_data) {
   if (stream->status_visible)
     clay_below_status_push_down();
   clay_response_write("\n");
+  clay_live_block_advance(&stream->commands->plan.block, 1);
 }
 
 static void close_response_for_tool(ClayConversationStream *stream) {
@@ -1132,6 +1138,8 @@ static void close_response_for_tool(ClayConversationStream *stream) {
       clay_below_status_finish_output();
     else
       fputc('\n', stdout);
+    clay_live_block_advance(&stream->commands->plan.block, 1);
+    clay_wrap_free(&stream->wrap);
     stream->response_active = 0;
     stream->status_visible = 0;
   } else if (stream->status_visible) {
@@ -1146,7 +1154,7 @@ static void append_label_text(ClayStr *out, const char *text) {
       clay_str_push(out, "\\x1b");
     else if (*p == '\t')
       clay_str_push_char(out, ' ');
-    else if (*p < 0x20)
+    else if (*p < 0x20 || *p == 0x7f)
       clay_str_push_char(out, '?');
     else
       clay_str_push_char(out, (char)*p);
@@ -1259,78 +1267,83 @@ static int command_fits_inline(const char *command) {
   return width < (size_t)clay_term_width();
 }
 
-/* Prints the steps that moved since the last time the plan was drawn, and
-   points the live status row at whichever one is running now. */
 static void render_plan(ClayCommands *commands) {
+  ClayPlan *plan = &commands->plan;
   const ClayTodoItem *active = NULL;
   size_t active_index = 0;
   size_t done = 0, failed = 0, skipped = 0;
-  int any_changed = 0;
-  for (size_t i = 0; i < commands->plan.todos.count; i++) {
-    ClayTodoItem *item = clay_array_get(&commands->plan.todos, i);
-    if (strcmp(item->status, "completed") == 0) done++;
-    if (strcmp(item->status, "failed") == 0) failed++;
-    if (strcmp(item->status, "skipped") == 0) skipped++;
-    if (strcmp(item->status, "in_progress") == 0 && !active) {
-      active = item;
-      active_index = i + 1;
+  size_t total = plan->todos.count;
+  size_t visible = total;
+  size_t capacity = clay_live_block_capacity();
+  /* Reuse the first drawing's footprint even if the model adds or drops
+     steps. Growing it would require moving replies already printed below. */
+  int fixed = plan->block.height &&
+              plan->block.width == clay_term_width() &&
+              plan->block.height == clay_term_height() && capacity;
+  if (fixed) capacity = plan->block.count;
+  if (capacity && total >= capacity) visible = capacity - 2;
+  size_t count = total ? (fixed ? capacity : 1 + visible + (visible < total)) : 0;
+  ClayStr *rows = calloc(count, sizeof(*rows));
+  if (count && !rows) {
+    clay_live_block_settle(&plan->block);
+    return;
+  }
+  for (size_t i = 0; i < count; i++) clay_str_init(&rows[i]);
+  for (size_t i = 0; i < total; i++) {
+    ClayTodoItem *item = clay_array_get(&plan->todos, i);
+    ClayStepState state = CLAY_STEP_PENDING;
+    if (strcmp(item->status, "completed") == 0) {
+      state = CLAY_STEP_DONE;
+      done++;
+    } else if (strcmp(item->status, "failed") == 0) {
+      state = CLAY_STEP_FAILED;
+      failed++;
+    } else if (strcmp(item->status, "skipped") == 0) {
+      state = CLAY_STEP_SKIPPED;
+      skipped++;
+    } else if (strcmp(item->status, "in_progress") == 0) {
+      state = CLAY_STEP_ACTIVE;
+      if (!active) {
+        active = item;
+        active_index = i + 1;
+      }
     }
-    if (!item->shown || strcmp(item->shown, item->status) != 0)
-      any_changed = 1;
+    if (i < visible)
+      clay_plan_step(&rows[i + 1], state, item->content, item->detail);
   }
-  /* The heading is a snapshot of the whole plan, not of the steps seen so
-     far, so count every status before drawing it. */
-  if (any_changed && commands->plan.todos.count > 0 &&
-      !commands->plan.header_shown) {
-    clay_plan_header(commands->plan.title, done, commands->plan.todos.count,
-                     failed, skipped);
-    commands->plan.header_shown = 1;
+  if (count) {
+    clay_plan_header(&rows[0], plan->title, done, total, failed, skipped);
+    if (visible < total)
+      clay_str_printf(&rows[visible + 1], "  … +%zu", total - visible);
   }
-  for (size_t i = 0; i < commands->plan.todos.count; i++) {
-    ClayTodoItem *item = clay_array_get(&commands->plan.todos, i);
-    int completed = strcmp(item->status, "completed") == 0;
-    int running = strcmp(item->status, "in_progress") == 0;
-    if (item->shown && strcmp(item->shown, item->status) == 0) continue;
-    clay_plan_step(completed   ? CLAY_STEP_DONE
-                   : running   ? CLAY_STEP_ACTIVE
-                   : strcmp(item->status, "failed") == 0
-                       ? CLAY_STEP_FAILED
-                   : strcmp(item->status, "skipped") == 0 ? CLAY_STEP_SKIPPED
-                                                          : CLAY_STEP_PENDING,
-                   item->content);
-    free(item->shown);
-    item->shown = strdup(item->status);
-    /* A step that stopped running has no current activity any more. */
-    if (!running) {
-      free(item->detail);
-      item->detail = NULL;
-    }
-  }
-  if (!active || commands->plan.todos.count == 0) {
+  clay_live_block_draw(&plan->block, rows, count);
+  for (size_t i = 0; i < count; i++) clay_str_free(&rows[i]);
+  free(rows);
+  if (!active) {
     clay_below_set_enabled("plan", 0);
     return;
   }
-  /* The row is shared with the model, the token counts and the mode, so the
-     step gets a short label rather than its whole sentence. The latest tool
-     activity goes after it: that is how the user sees what the running step
-     is actually doing without another transcript line per tool call. */
+  /* Below retains only a short pointer to the active step. */
   size_t bytes = 0;
   int columns = 0;
   while (active->content[bytes] && columns < CLAY_PLAN_STEP_COLUMNS) {
-    unsigned char c = (unsigned char)active->content[bytes];
-    bytes += (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
-    columns++;
+    size_t len;
+    columns += (int)clay_utf8_char_width(active->content + bytes, &len);
+    if (columns > CLAY_PLAN_STEP_COLUMNS) break;
+    bytes += len;
   }
   ClayStr text;
   clay_str_init(&text);
   clay_str_printf(&text, "%s%zu/%zu%s ", clay_color(CLAY_GRAY), active_index,
                   commands->plan.todos.count, clay_color(CLAY_RESET));
-  clay_str_push_n(&text, active->content, bytes);
+  ClayStr label;
+  clay_str_init(&label);
+  clay_str_push_n(&label, active->content, bytes);
+  append_label_text(&text, label.data);
+  clay_str_free(&label);
   if (active->content[bytes])
     clay_str_push(&text, "\xe2\x80\xa6");
-  if (active->detail && *active->detail)
-    clay_str_printf(&text, "%s \xc2\xb7 %s%s", clay_color(CLAY_GRAY),
-                    active->detail, clay_color(CLAY_RESET));
+
   clay_below_set_text("plan", text.data);
   clay_below_set_state("plan", CLAY_BELOW_LOADING);
   clay_below_set_enabled("plan", 1);
@@ -1361,7 +1374,7 @@ static void on_tool_call(const char *name, const char *arguments_json,
     stream->tool_calls++;
     stream->tool_task = clay_task_start("%s", label.data);
     stream->commands->active_tool_task = stream->tool_task;
-    /* Show what the running step is doing in the status row. */
+    /* Show what the running step is doing in the transcript block. */
     ClayTodoItem *step = NULL;
     for (size_t i = 0; i < stream->commands->plan.todos.count; i++) {
       ClayTodoItem *item = clay_array_get(&stream->commands->plan.todos, i);
@@ -1373,7 +1386,9 @@ static void on_tool_call(const char *name, const char *arguments_json,
     if (step) {
       free(step->detail);
       step->detail = strdup(label.data);
-      if (stream->commands->plan.rendered) render_plan(stream->commands);
+      if (stream->commands->plan.rendered &&
+          stream->commands->plan.block.count)
+        render_plan(stream->commands);
     }
   }
   clay_str_free(&label);
@@ -1396,9 +1411,11 @@ static void on_tool_result(const char *name, const ClayJson *result,
   if (strcmp(name, "todowrite") == 0) {
     if (ok)
       render_plan(stream->commands);
-    else
+    else {
       clay_sayc(CLAY_RED, "Plan rejected: %s",
                 clay_json_string_value(clay_json_object_get(result, "error")));
+      clay_live_block_settle(&stream->commands->plan.block);
+    }
     if (clay_term_is_interactive())
       clay_term_raw_enable();
     show_thinking(stream);
@@ -1426,9 +1443,14 @@ static void on_tool_result(const char *name, const ClayJson *result,
       if (clay_json_object_get(result, "exit_code"))
         clay_task_fail_with_label(stream->tool_task, label.data, "exit %ld",
                                   exit_code);
-      else if (*error)
-        clay_task_fail_with_label(stream->tool_task, label.data, "- %s", error);
-      else
+      else if (*error) {
+        ClayStr single_line;
+        clay_str_init(&single_line);
+        append_label_text(&single_line, error);
+        clay_task_fail_with_label(stream->tool_task, label.data, "- %s",
+                                  single_line.data);
+        clay_str_free(&single_line);
+      } else
         clay_task_fail_with_label(stream->tool_task, label.data, "");
     }
     clay_str_free(&label);
@@ -1437,6 +1459,7 @@ static void on_tool_result(const char *name, const ClayJson *result,
   } else
     clay_sayc(ok ? CLAY_GRAY : CLAY_RED, "%s: %s", ok ? "Executed" : "Failed",
               name);
+  clay_live_block_advance(&stream->commands->plan.block, 1);
   if (clay_term_is_interactive())
     clay_term_raw_enable();
   show_thinking(stream);
@@ -1449,6 +1472,10 @@ static void on_token(const char *text, void *userdata) {
   finish_thinking(stream);
   collapse_thinking(stream);
   clay_str_push(&stream->response, text);
+  /* Tabs and terminal controls can move the cursor outside the word wrapper. */
+  if (clay_term_width() <= clay_response_prefix_width() + 2 ||
+      strpbrk(text, "\t\x1b\b\v\f"))
+    clay_live_block_settle(&stream->commands->plan.block);
   stream->ended_after_tool = 0;
   if (!stream->response_active) {
     if (clay_term_is_interactive()) {
@@ -1468,6 +1495,7 @@ static void on_token(const char *text, void *userdata) {
       stream->wrapping = 1;
     }
     clay_response_begin();
+    clay_live_block_advance(&stream->commands->plan.block, 1);
     clay_wrap_init(&stream->wrap, clay_response_prefix_width(),
                    response_write_text, response_break_row, stream);
     stream->response_active = 1;
@@ -1506,11 +1534,17 @@ static void before_request(ClayJson *messages, void *userdata) {
      and the clone preserved every index the last usage report covered. */
   int collapsed = clay_commands_maybe_compact(commands);
   commands->conversation = saved;
-  if (collapsed > 0)
+  if (collapsed > 0) {
+    finish_thinking(stream);
+    collapse_thinking(stream);
+    close_response_for_tool(stream);
+    clay_live_block_settle(&commands->plan.block);
     clay_sayc(CLAY_GRAY,
               "Compacted %d old tool result%s to stay within the context "
               "budget.",
               collapsed, collapsed == 1 ? "" : "s");
+    show_thinking(stream);
+  }
   /* One message at each milestone, in the request that follows it. */
   int nudge = 0;
   const char *text = NULL;
@@ -1653,9 +1687,12 @@ void clay_commands_tools_free(ClayToolSet *set) {
   clay_array_free(&set->tools);
 }
 static int should_abort(void *userdata) {
-  (void)userdata;
+  ClayConversationStream *stream = userdata;
   if (clay_term_take_think_toggle()) {
-    clay_thinking_toggle();
+    if (clay_thinking_can_toggle()) {
+      clay_live_block_settle(&stream->commands->plan.block);
+      clay_thinking_toggle();
+    }
     return 0;
   }
   return clay_term_take_escape() || clay_term_take_interrupt();
@@ -1695,10 +1732,15 @@ static void begin_segment(int final, void *userdata) {
 }
 
 static void segment_continued(int segment, int max_segments, void *userdata) {
-  (void)userdata;
+  ClayConversationStream *stream = userdata;
+  finish_thinking(stream);
+  collapse_thinking(stream);
+  close_response_for_tool(stream);
+  clay_live_block_settle(&stream->commands->plan.block);
   clay_sayc(CLAY_GRAY,
             "Round budget reached; continuing automatically (%d/%d).", segment,
             max_segments);
+  show_thinking(stream);
 }
 
 static long billed_tokens(void *userdata) {
@@ -1806,7 +1848,18 @@ int clay_commands_run_message(ClayCommands *commands, const char *input) {
                               &exhausted, &forced_summary);
   if (clay_term_is_interactive())
     clay_term_raw_disable();
+  if (stream.tool_task) {
+    clay_task_fail(stream.tool_task, "");
+    commands->active_tool_task = NULL;
+  }
   clay_commands_tools_free(&tools);
+  clay_live_block_settle(&commands->plan.block);
+  clay_below_set_enabled("plan", 0);
+  for (size_t i = 0; i < commands->plan.todos.count; i++) {
+    ClayTodoItem *item = clay_array_get(&commands->plan.todos, i);
+    free(item->detail);
+    item->detail = NULL;
+  }
   drop_synthetic_messages(messages);
   struct timespec finished_at;
   clock_gettime(CLOCK_MONOTONIC, &finished_at);

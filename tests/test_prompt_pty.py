@@ -129,7 +129,8 @@ def viewport_resize_case():
         start = len(output)
         resize(3)
         os.kill(proc.pid, signal.SIGWINCH)
-        wait_for(b'\x1b[0m \x1b[3G', start)
+        reset = b'' if 'NO_COLOR' in os.environ else b'\x1b[0m'
+        wait_for(reset + b' \x1b[3G', start)
         start = len(output)
         resize(8)
         os.kill(proc.pid, signal.SIGWINCH)

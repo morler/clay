@@ -65,25 +65,24 @@ int main(void) {
     ClayTodoItem *failed = clay_array_get(&commands.plan.todos, 0);
     assert(strcmp(failed->status, "failed") == 0);
 
-    /* A step keeps its activity note when the same step is resent. */
-    failed->detail = strdup("Running make test");
+    /* The same running step keeps its activity; terminal steps do not. */
     result = call(&commands, "{\"title\":\"Ship the workflow view\",\"todos\":["
-                             "{\"content\":\"Ship it\",\"status\":\"completed\"}]}");
+                             "{\"content\":\"Ship it\",\"status\":\"in_progress\"}]}");
     assert(ok(result));
     clay_json_free(result);
-    ClayTodoItem *kept = clay_array_get(&commands.plan.todos, 0);
-    assert(kept->detail && strcmp(kept->detail, "Running make test") == 0);
-
-    /* An update that omits the optional title keeps the plan's heading,
-       and a heading already on screen stays there. */
-    commands.plan.header_shown = 1;
-    result = call(&commands, "{\"todos\":["
-                             "{\"content\":\"Ship it\",\"status\":\"completed\"}]}");
+    ClayTodoItem *running = clay_array_get(&commands.plan.todos, 0);
+    running->detail = strdup("Running make test");
+    result = call(&commands, "{\"todos\":[{\"content\":\"Ship it\",\"status\":\"in_progress\"}]}");
     assert(ok(result));
     clay_json_free(result);
+    running = clay_array_get(&commands.plan.todos, 0);
+    assert(running->detail && strcmp(running->detail, "Running make test") == 0);
+    result = call(&commands, "{\"todos\":[{\"content\":\"Ship it\",\"status\":\"completed\"}]}");
+    assert(ok(result));
+    clay_json_free(result);
+    assert(!((ClayTodoItem *)clay_array_get(&commands.plan.todos, 0))->detail);
     assert(commands.plan.title &&
            strcmp(commands.plan.title, "Ship the workflow view") == 0);
-    assert(commands.plan.header_shown == 1);
 
     /* A new plan after the old one finished gets a fresh heading. */
     result = call(&commands, "{\"title\":\"Next job\",\"todos\":["
@@ -91,7 +90,6 @@ int main(void) {
     assert(ok(result));
     clay_json_free(result);
     assert(commands.plan.title && strcmp(commands.plan.title, "Next job") == 0);
-    assert(commands.plan.header_shown == 0);
 
     /* Not an array at all. */
     result = call(&commands, "{\"todos\":\"nope\"}");

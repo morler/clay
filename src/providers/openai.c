@@ -1,5 +1,6 @@
 #include "scope.h"
 #include "output_limit.h"
+#include "tool_exec.h"
 #include "clay/providers/openai.h"
 
 #include "clay/array.h"
@@ -703,14 +704,17 @@ static void handle_tool_calls(ClayJson *messages, const ClayTool *tools,
   clay_json_array_push(messages, assistant);
   if (!execute) return;
 
-  for (size_t i = 0; i < st->tool_calls.count; i++) {
+  size_t count = st->tool_calls.count;
+  ClayToolCall *calls = calloc(count, sizeof(*calls));
+  ClayToolCallResult *results = calloc(count, sizeof(*results));
+  if (!calls || !results) {
+    free(calls); free(results);
+    return;
+  }
+  for (size_t i = 0; i < count; i++) {
     ClayToolCallAccum *tc = clay_array_get(&st->tool_calls, i);
-
-    if (callbacks && callbacks->on_tool_call) {
-      callbacks->on_tool_call(tc->name.data, tc->arguments.data,
-                              callbacks->userdata);
-    }
-
+    calls[i].name = tc->name.data;
+    calls[i].arguments = tc->arguments.data;
     const ClayTool *tool = NULL;
     for (size_t j = 0; j < tool_count; j++) {
       if (strcmp(tools[j].name, tc->name.data) == 0) {
@@ -718,16 +722,27 @@ static void handle_tool_calls(ClayJson *messages, const ClayTool *tools,
         break;
       }
     }
-
-    ClayJson *args = clay_json_parse(tc->arguments.data, NULL);
-    ClayJson *result = tool && tool->fn ? tool->fn(args, tool->userdata) : NULL;
-    if (!result)
+    calls[i].parallel_safe = tool && tool->parallel_safe;
+    if (callbacks && callbacks->on_tool_call)
+      callbacks->on_tool_call(tc->name.data, tc->arguments.data,
+                              callbacks->userdata);
+  }
+  clay_tool_exec_calls(calls, count, tools, tool_count, results,
+                       callbacks && callbacks->tool_aborted
+                           ? callbacks->tool_aborted : NULL,
+                       callbacks ? callbacks->userdata : NULL);
+  for (size_t i = 0; i < count; i++) {
+    ClayToolCallAccum *tc = clay_array_get(&st->tool_calls, i);
+    /* A call cancelled before it started still needs a tool message; the
+       assistant already carries the call. */
+    ClayJson *result = results[i].result;
+    if (!result) {
       result = clay_json_object();
-    clay_json_free(args);
-
-    if (callbacks && callbacks->on_tool_result) {
-      callbacks->on_tool_result(tc->name.data, result, callbacks->userdata);
+      clay_json_object_set(result, "ok", clay_json_bool(0));
+      clay_json_object_set(result, "error", clay_json_string("cancelled"));
     }
+    if (callbacks && callbacks->on_tool_result)
+      callbacks->on_tool_result(tc->name.data, result, callbacks->userdata);
 
     ClayStr result_json;
     clay_str_init(&result_json);
@@ -744,6 +759,7 @@ static void handle_tool_calls(ClayJson *messages, const ClayTool *tools,
 
     clay_str_free(&result_json);
   }
+  free(calls); free(results);
 }
 
 int clay_openai_run_with_refresh(ClayOpenAI *client, ClayJson *messages,

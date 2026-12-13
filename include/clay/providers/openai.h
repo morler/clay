@@ -61,6 +61,11 @@ typedef struct {
     ClayJson *parameters;
     ClayToolFn fn;
     void *userdata;
+    /* True when concurrent execution with another parallel-safe call is
+       safe: no shared state to mutate, no prompt to answer. The provider
+       loop runs a group of such calls in parallel and reports progress as
+       one group; everything else runs serially. */
+    int parallel_safe;
 } ClayTool;
 
 typedef enum {
@@ -100,6 +105,9 @@ typedef struct {
     void (*on_usage)(long input_tokens, long output_tokens, void *userdata);
     void (*on_error)(long status, const char *body, void *userdata);
     int (*should_abort)(void *userdata);
+    /* Optional: the same abort signal the tool scheduler polls, so a tool
+       can stop early. */
+    int (*tool_aborted)(void *userdata);
     void *userdata;
     /* Optional detailed usage. `cached_input_tokens_known` distinguishes an
        explicit zero from a provider that does not report cache usage. */

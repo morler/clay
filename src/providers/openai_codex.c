@@ -1,5 +1,6 @@
 #include "scope.h"
 #include "output_limit.h"
+#include "tool_exec.h"
 /* The public Responses API and the ChatGPT Codex backend share a stream
    format. Keep the subscription backend's requirements local to this file. */
 #include "clay/providers/openai_codex.h"
@@ -835,22 +836,42 @@ static void apply_calls(ClayJson *messages, const ClayTool *tools,
   clay_json_object_set(assistant, "tool_calls", calls);
   clay_json_array_push(messages, assistant);
   if (!execute) return;
-  for (size_t i = 0; i < s->calls.count; i++) {
+  size_t count = s->calls.count;
+  ClayToolCall *calls_json = calloc(count, sizeof(*calls_json));
+  ClayToolCallResult *results = calloc(count, sizeof(*results));
+  if (!calls_json || !results) {
+    free(calls_json); free(results);
+    return;
+  }
+  for (size_t i = 0; i < count; i++) {
     CodexToolCall *c = clay_array_get(&s->calls, i);
-    if (callbacks && callbacks->on_tool_call)
-      callbacks->on_tool_call(c->name.data, c->arguments.data,
-                              callbacks->userdata);
+    calls_json[i].name = c->name.data;
+    calls_json[i].arguments = c->arguments.data;
     const ClayTool *tool = NULL;
     for (size_t j = 0; j < tool_count; j++)
       if (strcmp(tools[j].name, c->name.data) == 0) {
         tool = &tools[j];
         break;
       }
-    ClayJson *args = clay_json_parse(c->arguments.data, NULL);
-    ClayJson *result = tool && tool->fn ? tool->fn(args, tool->userdata) : NULL;
-    clay_json_free(args);
-    if (!result)
+    calls_json[i].parallel_safe = tool && tool->parallel_safe;
+    if (callbacks && callbacks->on_tool_call)
+      callbacks->on_tool_call(c->name.data, c->arguments.data,
+                              callbacks->userdata);
+  }
+  clay_tool_exec_calls(calls_json, count, tools, tool_count, results,
+                       callbacks && callbacks->tool_aborted
+                           ? callbacks->tool_aborted : NULL,
+                       callbacks ? callbacks->userdata : NULL);
+  for (size_t i = 0; i < count; i++) {
+    CodexToolCall *c = clay_array_get(&s->calls, i);
+    /* A call cancelled before it started still needs a tool message; the
+       assistant already carries the call. */
+    ClayJson *result = results[i].result;
+    if (!result) {
       result = clay_json_object();
+      clay_json_object_set(result, "ok", clay_json_bool(0));
+      clay_json_object_set(result, "error", clay_json_string("cancelled"));
+    }
     if (callbacks && callbacks->on_tool_result)
       callbacks->on_tool_result(c->name.data, result, callbacks->userdata);
     ClayStr text;
@@ -865,6 +886,7 @@ static void apply_calls(ClayJson *messages, const ClayTool *tools,
     clay_json_array_push(messages, tool_message);
     clay_str_free(&text);
   }
+  free(calls_json); free(results);
 }
 static int ensure_token(ClayOpenAICodex *client) {
   return client->credentials.expires_at > 0 &&

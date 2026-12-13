@@ -6,9 +6,11 @@
 #define clay_commands_run_completion test_run_completion
 #include "../src/commands/message.c"
 #undef clay_commands_run_completion
+#include "../src/providers/tool_exec.h"
 
 #include <assert.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static int completion_result;
@@ -337,6 +339,85 @@ static char *capture_tool_output(ClayCommands *commands, const char *name,
 
 /* A completed tool leaves one quiet receipt and no body; a failure keeps the
    same single line, naming the command or target and the reason. */
+/* Parallel-safe calls run concurrently, in source order, with results that
+   keep their order even when one fails. A cancelled call gets no result. */
+typedef struct {
+  int inside;
+  int overlap;
+} OverlapState;
+
+static ClayJson *parallel_tool(const ClayJson *arguments, void *userdata) {
+  (void)arguments;
+  (void)userdata;
+  ClayJson *result = clay_json_object();
+  clay_json_object_set(result, "ok", clay_json_bool(1));
+  clay_json_object_set(result, "path", clay_json_string("src/a.c"));
+  return result;
+}
+
+static ClayJson *failing_tool(const ClayJson *arguments, void *userdata) {
+  (void)arguments;
+  (void)userdata;
+  ClayJson *result = clay_json_object();
+  clay_json_object_set(result, "ok", clay_json_bool(0));
+  clay_json_object_set(result, "error", clay_json_string("boom"));
+  return result;
+}
+
+static ClayJson *slow_tool(const ClayJson *arguments, void *userdata) {
+  (void)arguments;
+  OverlapState *state = userdata;
+  state->inside++;
+  if (state->inside > 1) state->overlap = 1;
+  clay_term_sleep_ms(50);
+  state->inside--;
+  ClayJson *result = clay_json_object();
+  clay_json_object_set(result, "ok", clay_json_bool(1));
+  return result;
+}
+
+static int abort_now(void *userdata) {
+  (void)userdata;
+  return 1;
+}
+
+static void test_parallel_tools(void) {
+  const ClayTool tools[] = {
+      {"read", NULL, NULL, parallel_tool, NULL, 1},
+      {"write", NULL, NULL, failing_tool, NULL, 0},
+  };
+  const ClayToolCall calls[] = {
+      {"read", "{}", 1},
+      {"write", "{}", 0},
+      {"read", "{}", 1},
+  };
+  ClayToolCallResult results[3] = {0};
+  clay_tool_exec_calls(calls, 3, tools, 2, results, NULL, NULL);
+  assert(results[0].result && results[2].result);
+  assert(clay_json_bool_value(clay_json_object_get(results[0].result, "ok")));
+  assert(!clay_json_bool_value(clay_json_object_get(results[1].result, "ok")));
+  for (size_t i = 0; i < 3; i++) clay_json_free(results[i].result);
+
+  /* Two overlapping reads: both are inside the tool at the same time. */
+  OverlapState overlap = {0, 0};
+  const ClayTool slow_tools[] = {{"read", NULL, NULL, slow_tool, &overlap, 1}};
+  const ClayToolCall slow_calls[] = {{"read", "{}", 1}, {"read", "{}", 1}};
+  ClayToolCallResult slow_results[2] = {0};
+  clay_tool_exec_calls(slow_calls, 2, slow_tools, 1, slow_results, NULL,
+                       NULL);
+  assert(overlap.overlap);
+  for (size_t i = 0; i < 2; i++) clay_json_free(slow_results[i].result);
+
+  /* Cancellation: a queued call is never started and gets no result. */
+  ClayToolCallResult cancelled[2] = {0};
+  clay_tool_exec_calls(slow_calls, 2, slow_tools, 1, cancelled, abort_now,
+                       NULL);
+  /* The first call may already be in flight when the abort fires; the
+     queued second one must not start. */
+  assert(!cancelled[1].result);
+  for (size_t i = 0; i < 2; i++) clay_json_free(cancelled[i].result);
+}
+
 static void test_tool_receipts(ClayCommands *commands) {
   int colors = clay_term_color_enabled();
   clay_term_set_color_enabled(0);
@@ -925,6 +1006,7 @@ int main(void) {
   }
   test_clip_output();
   test_plan_rendering(commands);
+  test_parallel_tools();
   test_tool_receipts(commands);
   test_status_receipt(commands);
   test_hidden_reasoning(output);

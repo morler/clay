@@ -1,4 +1,5 @@
 #include "context.h"
+#include "../providers/tool_exec.h"
 #include "clay/config.h"
 #include "clay/providers/retry.h"
 #include "clay/shell.h"
@@ -15,6 +16,8 @@
 #define CLAY_THINKING_LIMIT (4 * 1024 * 1024)
 #define CLAY_ASK_USER_MAX_OPTIONS 6
 
+typedef struct ClayToolGroup ClayToolGroup;
+
 typedef struct {
   ClayCommands *commands;
   int status_visible;
@@ -27,6 +30,13 @@ typedef struct {
   int has_usage;
   long last_prompt_tokens; /* the last request's prompt, not the turn's sum */
   ClayTask *tool_task;
+  /* Parallel-safe calls of the current round: how many have arrived and how
+     many have finished, so the group block settles once the round ends. */
+  ClayToolGroup *tool_group;
+  size_t tool_group_arrived;
+  size_t tool_group_finished;
+  char *first_parallel_name; /* the round's first parallel call, before the
+                                group block forms */
   ClayStr response;
   ClayWrap wrap; /* word wrap for the streamed answer */
   int wrapping;  /* off when stdout is not a terminal */
@@ -1317,6 +1327,87 @@ static int command_fits_inline(const char *command) {
   return width < (size_t)clay_term_width();
 }
 
+/* Parallel-safe calls of one assistant round, drawn as one live block: a
+   header row plus one row per call. Rows are reserved when the group first
+   forms and only the matching row changes as a call starts or finishes. */
+struct ClayToolGroup {
+  ClayLiveBlock block;
+  size_t count; /* rows reserved so far, grows to the round's total */
+  size_t failed;
+  struct {
+    char *name;
+    int state; /* 0 pending, 1 running, 2 done, 3 failed */
+  } rows[CLAY_TOOL_EXEC_MAX_PARALLEL];
+};
+
+static void tool_group_render(ClayToolGroup *group) {
+  ClayStr *rows = calloc(group->count + 1, sizeof(*rows));
+  if (!rows) return;
+  for (size_t i = 0; i <= group->count; i++) clay_str_init(&rows[i]);
+  clay_str_printf(&rows[0], "  %s%s%s %zu tools in parallel",
+                  clay_color(CLAY_GRAY), CLAY_ICON_DOT, clay_color(CLAY_RESET),
+                  group->count);
+  for (size_t i = 0; i < group->count; i++) {
+    const char *icon = CLAY_ICON_DOT;
+    const char *icon_color = CLAY_GRAY;
+    const char *state_name = group->rows[i].state == 1 ? "Running"
+                           : group->rows[i].state == 3 ? "Failed"
+                           : "Done";
+    if (group->rows[i].state == 3) {
+      icon = CLAY_ICON_CROSS;
+      icon_color = CLAY_RED;
+    } else if (group->rows[i].state == 2) {
+      icon = CLAY_ICON_CHECK;
+      icon_color = CLAY_GREEN;
+    }
+    clay_str_printf(&rows[i + 1], "  %s%s%s %s%s%s", clay_color(icon_color),
+                    icon, clay_color(CLAY_RESET), clay_color(CLAY_GRAY),
+                    state_name, clay_color(CLAY_RESET));
+    if (group->rows[i].name) {
+      clay_str_printf(&rows[i + 1], "%s: %s", clay_color(CLAY_GRAY),
+                      group->rows[i].name);
+    }
+  }
+  clay_live_block_draw(&group->block, rows, group->count + 1);
+  for (size_t i = 0; i <= group->count; i++) clay_str_free(&rows[i]);
+  free(rows);
+}
+
+static void tool_group_add(ClayToolGroup *group) {
+  if (group->count >= CLAY_TOOL_EXEC_MAX_PARALLEL) return;
+  group->rows[group->count].name = NULL;
+  group->rows[group->count].state = 0;
+  group->count++;
+}
+
+static void tool_group_free(ClayToolGroup *group) {
+  if (!group) return;
+  clay_live_block_settle(&group->block);
+  for (size_t i = 0; i < group->count; i++) free(group->rows[i].name);
+  free(group);
+}
+
+static void on_tool_group_settle(ClayConversationStream *stream) {
+  if (!stream->tool_group) return;
+  tool_group_free(stream->tool_group);
+  stream->tool_group = NULL;
+  stream->tool_group_arrived = 0;
+  stream->tool_group_finished = 0;
+  /* The group's rows are printed output now; the plan block's drawing ends
+     above them, so it settles and redraws from the next row on. */
+  clay_live_block_settle(&stream->commands->plan.block);
+}
+
+/* The tools registered as parallel-safe, matching the provider's
+   classification of the same names. */
+static int tool_is_parallel_safe(const char *name) {
+  static const char *const parallel[] = {"read", "glob", "grep", "repo_map"};
+  for (size_t i = 0; i < sizeof(parallel) / sizeof(*parallel); i++)
+    if (strcmp(name, parallel[i]) == 0)
+      return 1;
+  return 0;
+}
+
 static void render_plan(ClayCommands *commands) {
   ClayPlan *plan = &commands->plan;
   const ClayTodoItem *active = NULL;
@@ -1420,26 +1511,59 @@ static void on_tool_call(const char *name, const char *arguments_json,
   clay_str_init(&label);
   tool_label(&label, name, 0, 0, detail);
   clay_json_free(args);
-  if (strcmp(name, "todowrite") != 0) {
-    stream->tool_calls++;
-    stream->tool_task = clay_task_start("%s", label.data);
-    stream->commands->active_tool_task = stream->tool_task;
-    /* Show what the running step is doing in the transcript block. */
-    ClayTodoItem *step = NULL;
-    for (size_t i = 0; i < stream->commands->plan.todos.count; i++) {
-      ClayTodoItem *item = clay_array_get(&stream->commands->plan.todos, i);
-      if (strcmp(item->status, "in_progress") == 0) {
-        step = item;
-        break;
+  if (strcmp(name, "todowrite") == 0) {
+    clay_str_free(&label);
+    return;
+  }
+  stream->tool_calls++;
+  /* A parallel-safe call joins the round's group block only once the round
+     has a second one: a lone read stays a plain receipt row. */
+  if (tool_is_parallel_safe(name)) {
+    if (stream->tool_group_arrived >= 1) {
+      if (!stream->tool_group) {
+        stream->tool_group = calloc(1, sizeof(*stream->tool_group));
+        if (stream->tool_group) {
+          tool_group_add(stream->tool_group);
+          tool_group_add(stream->tool_group);
+          stream->tool_group->rows[0].name = strdup(stream->first_parallel_name);
+          stream->tool_group->rows[0].state = 1;
+          free(stream->first_parallel_name);
+          stream->first_parallel_name = NULL;
+        }
       }
+      stream->tool_group_arrived++;
+      if (stream->tool_group &&
+          stream->tool_group_arrived <= stream->tool_group->count) {
+        size_t index = stream->tool_group_arrived - 1;
+        free(stream->tool_group->rows[index].name);
+        stream->tool_group->rows[index].name = strdup(name);
+        stream->tool_group->rows[index].state = 1;
+        tool_group_render(stream->tool_group);
+      }
+      clay_str_free(&label);
+      return;
     }
-    if (step) {
-      free(step->detail);
-      step->detail = strdup(label.data);
-      if (stream->commands->plan.rendered &&
-          stream->commands->plan.block.count)
-        render_plan(stream->commands);
+    free(stream->first_parallel_name);
+    stream->first_parallel_name = strdup(name);
+    stream->tool_group_arrived = 1;
+  }
+  stream->tool_task = clay_task_start("%s", label.data);
+  stream->commands->active_tool_task = stream->tool_task;
+  /* Show what the running step is doing in the transcript block. */
+  ClayTodoItem *step = NULL;
+  for (size_t i = 0; i < stream->commands->plan.todos.count; i++) {
+    ClayTodoItem *item = clay_array_get(&stream->commands->plan.todos, i);
+    if (strcmp(item->status, "in_progress") == 0) {
+      step = item;
+      break;
     }
+  }
+  if (step) {
+    free(step->detail);
+    step->detail = strdup(label.data);
+    if (stream->commands->plan.rendered &&
+        stream->commands->plan.block.count)
+      render_plan(stream->commands);
   }
   clay_str_free(&label);
 }
@@ -1466,6 +1590,25 @@ static void on_tool_result(const char *name, const ClayJson *result,
                 clay_json_string_value(clay_json_object_get(result, "error")));
       clay_live_block_settle(&stream->commands->plan.block);
     }
+    if (clay_term_is_interactive())
+      clay_term_raw_enable();
+    show_thinking(stream);
+    return;
+  }
+  /* A parallel-safe call's row in the group block carries its outcome. */
+  if (tool_is_parallel_safe(name) && stream->tool_group) {
+    stream->tool_group_finished++;
+    for (size_t i = 0; i < stream->tool_group->count; i++) {
+      if (stream->tool_group->rows[i].state != 1)
+        continue;
+      stream->tool_group->rows[i].state = ok ? 2 : 3;
+      if (!ok) stream->tool_group->failed++;
+      break;
+    }
+    tool_group_render(stream->tool_group);
+    if (stream->tool_group_finished >= stream->tool_group_arrived &&
+        stream->tool_group_arrived >= 2)
+      on_tool_group_settle(stream);
     if (clay_term_is_interactive())
       clay_term_raw_enable();
     show_thinking(stream);
@@ -1636,7 +1779,16 @@ static void on_usage_details(const ClayTokenUsage *usage, void *userdata) {
 static void add_tool(ClayToolSet *set, const char *name, const char *description,
                      ClayJson *schema, ClayToolFn fn, void *userdata) {
   clay_array_push_val(&set->schemas, &schema);
-  ClayTool tool = {name, description, schema, fn, userdata};
+  ClayTool tool = {name, description, schema, fn, userdata, 0};
+  clay_array_push_val(&set->tools, &tool);
+}
+
+/* Read-only inspection tools: several may run at once without interfering. */
+static void add_parallel_tool(ClayToolSet *set, const char *name,
+                              const char *description, ClayJson *schema,
+                              ClayToolFn fn, void *userdata) {
+  clay_array_push_val(&set->schemas, &schema);
+  ClayTool tool = {name, description, schema, fn, userdata, 1};
   clay_array_push_val(&set->tools, &tool);
 }
 
@@ -1660,7 +1812,7 @@ void clay_commands_tools_build(ClayCommands *commands, ClayPlan *plan,
            "Replaces this chat's short-term scratchpad, shown alongside the "
            "conversation every turn.",
            remember_schema(), remember_tool, commands);
-  add_tool(set, "read",
+  add_parallel_tool(set, "read",
            "Reads one or more files from the workspace, with line numbers. Pass "
            "every file you need in one call via paths[], each with optional "
            "offset/limit. Prefer this over shell_exec for reading files.",
@@ -1673,10 +1825,10 @@ void clay_commands_tools_build(ClayCommands *commands, ClayPlan *plan,
            "replacements via edits[] in one call. Prefer this over "
            "shell_exec/sed for edits.",
            clay_fs_tool_edit_schema(), edit_tool_checkpointed, commands);
-  add_tool(set, "glob",
+  add_parallel_tool(set, "glob",
            "Lists files in the workspace whose path matches a wildcard pattern.",
            clay_fs_tool_glob_schema(), glob_tool_gated, commands);
-  add_tool(set, "grep",
+  add_parallel_tool(set, "grep",
            "Searches file contents in the workspace for a regular expression. "
            "Pass several files or directories via paths[] in one call.",
            clay_fs_tool_grep_schema(), grep_tool_gated, commands);
@@ -1684,7 +1836,7 @@ void clay_commands_tools_build(ClayCommands *commands, ClayPlan *plan,
            "Writes the full task plan, shown to the user as a checklist. Use for "
            "any multi-step task.",
            todowrite_schema(), todowrite_tool, plan);
-  add_tool(set, "repo_map",
+  add_parallel_tool(set, "repo_map",
            "Lists the workspace's top-level definitions (functions, classes, "
            "structs, ...) ranked by how often they are referenced.",
            clay_fs_tool_repo_map_schema(), clay_fs_tool_repo_map, commands);
@@ -1883,6 +2035,7 @@ int clay_commands_run_message(ClayCommands *commands, const char *input) {
   callbacks.on_error = on_error;
   callbacks.on_http_error = on_http_error;
   callbacks.should_abort = should_abort;
+  callbacks.tool_aborted = should_abort;
   callbacks.userdata = &stream;
   commands->messages_sent++;
   struct timespec started_at;
@@ -1903,6 +2056,7 @@ int clay_commands_run_message(ClayCommands *commands, const char *input) {
     commands->active_tool_task = NULL;
   }
   clay_commands_tools_free(&tools);
+  on_tool_group_settle(&stream);
   clay_live_block_settle(&commands->plan.block);
   clay_below_set_enabled("plan", 0);
   for (size_t i = 0; i < commands->plan.todos.count; i++) {

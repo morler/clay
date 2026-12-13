@@ -388,6 +388,81 @@ static void test_tool_receipts(ClayCommands *commands) {
   clay_term_set_color_enabled(colors);
 }
 
+/* The closing status row summarizes the plan: a fully done plan reads
+   "Done · N/N", a failed or skipped step makes the whole turn a failure
+   ("Finished with issues · x/y · counts"), and a paused turn says how to
+   continue instead of showing counts. With no plan it stays the old
+   tool-and-time line. */
+static void test_status_receipt(ClayCommands *commands) {
+  int colors = clay_term_color_enabled();
+  clay_term_set_color_enabled(0);
+
+  struct {
+    const char *plan;
+    size_t tool_calls;
+    ClayTurnOutcome outcome;
+    const char *text;
+  } cases[] = {
+      {NULL, 3, CLAY_TURN_DONE, "✓ 3 tools · 12.0s"},
+      {"[{\"content\":\"Build\",\"status\":\"completed\"},"
+       "{\"content\":\"Deploy\",\"status\":\"completed\"},"
+       "{\"content\":\"Verify\",\"status\":\"completed\"}]",
+       2, CLAY_TURN_DONE, "✓ Done 2 tools · 3/3 · 12.0s"},
+      {"[{\"content\":\"Build\",\"status\":\"completed\"},"
+       "{\"content\":\"Deploy\",\"status\":\"completed\"},"
+       "{\"content\":\"Verify\",\"status\":\"in_progress\"}]",
+       2, CLAY_TURN_DONE,
+       "✗ Finished with issues 2 tools · 2/3 · 12.0s"},
+      {"[{\"content\":\"Build\",\"status\":\"completed\"},"
+       "{\"content\":\"Deploy\",\"status\":\"failed\"},"
+       "{\"content\":\"Verify\",\"status\":\"skipped\"}]",
+       1, CLAY_TURN_DONE,
+       "✗ Finished with issues 1 tool · 1/3 · 1 failed · 1 skipped · 12.0s"},
+      {"[{\"content\":\"Build\",\"status\":\"in_progress\"}]",
+       1, CLAY_TURN_PAUSED,
+       "✓ Paused · reply to continue · 1 tool · 12.0s"},
+      {NULL, 3, CLAY_TURN_FAILED, "✗ 3 tools · 12.0s"},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    clay_plan_clear(&commands->plan);
+    if (cases[i].plan) {
+      ClayStr body;
+      clay_str_init(&body);
+      clay_str_printf(&body, "{\"todos\":%s}", cases[i].plan);
+      plan_write(&commands->plan, body.data);
+      clay_str_free(&body);
+    }
+    set_status(&commands->plan, 12.0, cases[i].tool_calls, cases[i].outcome);
+    /* Capture only the status row: render_plan would redraw the plan block
+       and shift the row the receipt lives on. */
+    fflush(stdout);
+    FILE *capture = tmpfile();
+    assert(capture);
+    int saved = dup(STDOUT_FILENO);
+    assert(saved >= 0);
+    assert(dup2(fileno(capture), STDOUT_FILENO) >= 0);
+    clay_below_render_status();
+    fflush(stdout);
+    assert(fseek(capture, 0, SEEK_END) == 0);
+    long length = ftell(capture);
+    assert(length >= 0 && fseek(capture, 0, SEEK_SET) == 0);
+    char *row = calloc((size_t)length + 1, 1);
+    assert(row);
+    assert(fread(row, 1, (size_t)length, capture) == (size_t)length);
+    assert(dup2(saved, STDOUT_FILENO) >= 0);
+    close(saved);
+    fclose(capture);
+    if (!strstr(row, cases[i].text)) {
+      fprintf(stderr, "case %zu expected [%s] got [%s]\n", i,
+              cases[i].text, row);
+      assert(strstr(row, cases[i].text));
+    }
+    free(row);
+  }
+  clay_plan_clear(&commands->plan);
+  clay_term_set_color_enabled(colors);
+}
+
 static char *read_chat_file(ClayCommands *commands, const char *home,
                             const char *name) {
   ClayStr path;
@@ -851,6 +926,7 @@ int main(void) {
   test_clip_output();
   test_plan_rendering(commands);
   test_tool_receipts(commands);
+  test_status_receipt(commands);
   test_hidden_reasoning(output);
   partial_saved = NULL;
   fflush(stdout);

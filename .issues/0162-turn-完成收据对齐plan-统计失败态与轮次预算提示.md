@@ -1,7 +1,7 @@
 ---
 id: 162
 title: turn 完成收据对齐：plan 统计、失败态与轮次预算提示
-status: open
+status: closed
 priority: high
 labels:
     - type:feature
@@ -10,7 +10,8 @@ relations:
     blocks:
         - 160
 created: "2026-11-23"
-updated: "2026-11-23"
+updated: "2026-12-13"
+closed: "2026-12-13"
 ---
 
 ## 现状

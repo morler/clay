@@ -1020,15 +1020,65 @@ static void hide_status(ClayConversationStream *stream) {
   stream->status_visible = 0;
 }
 
-static void set_status(double seconds, int success, size_t tool_calls) {
+/* How the turn ended, for the closing status row. */
+typedef enum {
+  CLAY_TURN_DONE,      /* rc == 0 */
+  CLAY_TURN_FAILED,    /* provider or network error, or the user aborted */
+  CLAY_TURN_PAUSED,    /* ran out of rounds with the job still open */
+} ClayTurnOutcome;
+
+static void set_status(ClayPlan *plan, double seconds, size_t tool_calls,
+                       ClayTurnOutcome outcome) {
+  size_t total = plan->todos.count, done = 0, failed = 0, skipped = 0;
+  for (size_t i = 0; i < total; i++) {
+    const ClayTodoItem *item = clay_array_get(&plan->todos, i);
+    if (strcmp(item->status, "completed") == 0)
+      done++;
+    else if (strcmp(item->status, "failed") == 0)
+      failed++;
+    else if (strcmp(item->status, "skipped") == 0)
+      skipped++;
+  }
+  /* A failed step makes the whole turn a failure, like neo's "Finished with
+     issues"; a paused turn is unfinished, not failed, and carries no counts.
+     The success icon comes from the below module's FINISHED state; the
+     failure one is part of the text, since no state draws a cross. */
+  int success = outcome == CLAY_TURN_PAUSED ||
+                (outcome == CLAY_TURN_DONE && done == total);
+  const char *color = success ? CLAY_GREEN : CLAY_RED;
+  /* Segments are joined by " · " so no combination leaves a dangling one. */
   ClayStr text;
   clay_str_init(&text);
-  if (tool_calls > 0)
-    clay_str_printf(&text, "%s%zu tool%s%s \xc2\xb7 ", clay_color(CLAY_GRAY),
-                    tool_calls, tool_calls == 1 ? "" : "s",
+  int first = 1;
+  if (outcome == CLAY_TURN_PAUSED) {
+    clay_str_printf(&text, "%sPaused · reply to continue%s", clay_color(color),
                     clay_color(CLAY_RESET));
-  clay_str_printf(&text, "%s%.1fs%s",
-                  clay_color(success ? CLAY_GREEN : CLAY_RED), seconds,
+    first = 0;
+  } else {
+    if (!success)
+      clay_str_printf(&text, "%s%s%s ", clay_color(CLAY_RED), CLAY_ICON_CROSS,
+                      clay_color(CLAY_RESET));
+    if (total > 0)
+      clay_str_printf(&text, "%s%s%s ", clay_color(color),
+                      done == total ? "Done" : "Finished with issues",
+                      clay_color(CLAY_RESET));
+  }
+  if (tool_calls > 0) {
+    if (!first) clay_str_push(&text, " · ");
+    first = 0;
+    clay_str_printf(&text, "%s%zu tool%s%s", clay_color(CLAY_GRAY), tool_calls,
+                    tool_calls == 1 ? "" : "s", clay_color(CLAY_RESET));
+  }
+  if (total > 0 && outcome != CLAY_TURN_PAUSED) {
+    if (!first) clay_str_push(&text, " · ");
+    first = 0;
+    clay_str_printf(&text, "%s%zu/%zu%s", clay_color(CLAY_GRAY), done, total,
+                    clay_color(CLAY_RESET));
+    if (failed) clay_str_printf(&text, " · %zu failed", failed);
+    if (skipped) clay_str_printf(&text, " · %zu skipped", skipped);
+  }
+  if (!first) clay_str_push(&text, " · ");
+  clay_str_printf(&text, "%s%.1fs%s", clay_color(color), seconds,
                   clay_color(CLAY_RESET));
   clay_below_set_text("status", text.data);
   clay_below_stop_elapsed("status");
@@ -1886,7 +1936,7 @@ int clay_commands_run_message(ClayCommands *commands, const char *input) {
     }
     /* Stop the clock and the spinner, or they keep running under the next
        prompt as if the turn were still going. */
-    set_status(seconds, 0, stream.tool_calls);
+    set_status(&commands->plan, seconds, stream.tool_calls, CLAY_TURN_FAILED);
     clay_sayc(CLAY_YELLOW, "Operation aborted by user.");
     if (save_failed)
       clay_sayc(CLAY_RED, "Could not save the chat journal.");
@@ -1908,7 +1958,9 @@ int clay_commands_run_message(ClayCommands *commands, const char *input) {
                               forced_summary ? "incomplete" : "completed") != 0;
     clay_json_free(commands->conversation);
     commands->conversation = messages;
-    set_status(seconds, rc == 0, stream.tool_calls);
+    set_status(&commands->plan, seconds, stream.tool_calls,
+               rc == CLAY_RUN_OUT_OF_ROUNDS ? CLAY_TURN_PAUSED
+                                            : CLAY_TURN_DONE);
     if (stream.has_usage) {
       commands->last_prompt_tokens = stream.last_prompt_tokens;
       commands->accounted_messages = clay_json_array_count(messages);
@@ -1940,7 +1992,7 @@ int clay_commands_run_message(ClayCommands *commands, const char *input) {
                                        stream.error_status > 0 ? "provider_error"
                                                                : "network_error") != 0;
     clay_json_free(messages);
-    set_status(seconds, 0, stream.tool_calls);
+    set_status(&commands->plan, seconds, stream.tool_calls, CLAY_TURN_FAILED);
   }
   /* However the turn ended, say so: a turn that stops mid-job and one that
      dies on a provider error both used to end in silence once any output had
@@ -1954,10 +2006,7 @@ int clay_commands_run_message(ClayCommands *commands, const char *input) {
     }
     if (rc == CLAY_RUN_OUT_OF_ROUNDS)
       clay_sayc(CLAY_YELLOW,
-                "Stopped after %d rounds of tool calls with the job still "
-                "open. The work so far is kept - send another message to "
-                "continue.",
-                CLAY_AGENT_MAX_ROUNDS * CLAY_AGENT_MAX_SEGMENTS + 1);
+                "The job is still open; send another message to continue.");
     else if (rc != 0 && stream.sse_rate_limit)
       clay_sayc(CLAY_RED, "Provider request failed (SSE 429; HTTP %ld).",
                 stream.error_status);

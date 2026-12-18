@@ -20,7 +20,6 @@ typedef struct {
 typedef struct {
   ToolSlotWork *slots;
   size_t *indices; /* the parallel-safe slots, in source order */
-  size_t count;
   size_t in_group; /* parallel-safe calls */
   size_t next;     /* next group call to start */
   size_t active;   /* group calls running */
@@ -49,11 +48,8 @@ static void run_one(ToolGroup *group, size_t index) {
 
 static void *worker(void *argument) {
   ToolGroup *group = argument;
-  pthread_mutex_lock(&group->lock);
   for (;;) {
-    while (!group->aborted && group->next >= group->in_group &&
-           group->active == 0)
-      pthread_cond_wait(&group->cond, &group->lock);
+    pthread_mutex_lock(&group->lock);
     if (group->aborted || group->next >= group->in_group) {
       pthread_mutex_unlock(&group->lock);
       return NULL;
@@ -74,15 +70,10 @@ static void *worker(void *argument) {
 static void timed_wait(ToolGroup *group) {
   pthread_mutex_lock(&group->lock);
   for (;;) {
-    if (group->should_abort &&
-        group->should_abort(group->abort_userdata) && !group->aborted) {
+    if (group->active == 0 && group->next >= group->in_group)
+      break;
+    if (group->should_abort && group->should_abort(group->abort_userdata)) {
       group->aborted = 1;
-      pthread_cond_broadcast(&group->cond);
-    }
-    if (group->aborted ||
-        (group->active == 0 && group->next >= group->in_group)) {
-      group->aborted = 1;
-      pthread_cond_broadcast(&group->cond);
       break;
     }
     /* A worker that already took its slot keeps running; the coordinator
@@ -137,7 +128,6 @@ void clay_tool_exec_calls(const ClayToolCall *calls, size_t count,
   ToolGroup group = {0};
   group.slots = slots;
   group.indices = indices;
-  group.count = count;
   group.in_group = in_group;
   group.should_abort = should_abort;
   group.abort_userdata = userdata;
@@ -150,21 +140,26 @@ void clay_tool_exec_calls(const ClayToolCall *calls, size_t count,
 
   pthread_t threads[CLAY_TOOL_EXEC_MAX_PARALLEL];
   size_t spawned = 0;
-  for (size_t i = 0; i < in_group; i++)
-    if (pthread_create(&threads[spawned], NULL, worker, &group) == 0)
-      spawned++;
-    else
+  group.aborted = should_abort && should_abort(userdata);
+  size_t workers = in_group < CLAY_TOOL_EXEC_MAX_PARALLEL
+                       ? in_group : CLAY_TOOL_EXEC_MAX_PARALLEL;
+  for (; !group.aborted && spawned < workers; spawned++)
+    if (pthread_create(&threads[spawned], NULL, worker, &group) != 0)
       break;
-  for (size_t i = spawned; i < in_group; i++)
-    run_one(&group, i);
 
   if (spawned) {
     timed_wait(&group);
     for (size_t i = 0; i < spawned; i++)
       pthread_join(threads[i], NULL);
+  } else if (!group.aborted) {
+    for (size_t i = 0; i < in_group; i++) {
+      if (should_abort && should_abort(userdata)) {
+        group.aborted = 1;
+        break;
+      }
+      run_one(&group, indices[i]);
+    }
   }
-  if (group.aborted)
-    pthread_cond_broadcast(&group.cond);
 
   /* Serial tail: everything not parallel-safe, in source order. Once the
      abort fired nothing new starts; unfinished calls stay cancelled. */
@@ -172,6 +167,8 @@ void clay_tool_exec_calls(const ClayToolCall *calls, size_t count,
     for (size_t i = 0; i < count; i++) {
       if (slots[i].tool && slots[i].tool->parallel_safe)
         continue;
+      if (should_abort && should_abort(userdata))
+        break;
       run_one(&group, i);
     }
   }

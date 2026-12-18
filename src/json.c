@@ -404,7 +404,8 @@ static char *parse_string_raw(const char **pp) {
                     clay_str_free(&s);
                     return NULL;
                 }
-                if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                /* JSON strings become C strings; an embedded NUL would hide the suffix. */
+                if (cp == 0 || (cp >= 0xDC00 && cp <= 0xDFFF)) {
                     clay_str_free(&s);
                     return NULL;
                 }

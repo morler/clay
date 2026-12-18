@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise subagent cancellation using a real terminal."""
+"""Exercise subagent cancellation and branch progress using a real terminal."""
 import os
 import pty
 import select
@@ -8,6 +8,9 @@ import subprocess
 import sys
 import tempfile
 import time
+
+sys.dont_write_bytecode = True
+from test_plan_pty import pty_output, screen
 
 for scenario in ('double_escape', 'escape_sigint', 'late_escape', 'late_sigint'):
   master, slave = pty.openpty()
@@ -48,4 +51,28 @@ for scenario in ('double_escape', 'escape_sigint', 'late_escape', 'late_sigint')
               proc.wait()
           os.close(master)
           os.close(slave)
+with tempfile.TemporaryDirectory() as home:
+    env = {**os.environ, 'HOME': home, 'TERM': 'xterm', 'NO_COLOR': '1',
+           'CLAY_PTY_PROGRESS': '1'}
+    output = pty_output(env)
+    rows = screen(output, 30, 80)
+    branches = [row.strip() for row in rows if ' branch' in row]
+    assert len(branches) == 2, rows
+    assert 'First branch' in branches[0] and 'Second branch' in branches[1], rows
+    assert any(row.startswith('✓') and ' · read (' in row for row in branches), rows
+    assert any(row.startswith('✗') and ' · grep (' in row for row in branches), rows
+    assert any('● First branch' in line for line in output.splitlines()), output
+    assert 'AFTER BATCH' in rows, rows
+
+    env['CLAY_PTY_PERMISSION'] = '1'
+    output = pty_output(env, width=55, reply=(b'Skip this call', b'\r'))
+    rows = screen(output.replace('\x1b]9;Clay permission required: Read: fixture.txt\a', ''),
+                  30, 55)
+    for marker in ('Read: fixture.txt', '✓ Allowed once', 'AFTER BATCH'):
+        assert any(marker in row for row in rows), rows
+    assert max(i for i, row in enumerate(rows) if 'First branch' in row) > next(
+        i for i, row in enumerate(rows) if '✓ Allowed once' in row), rows
+
+    output = pty_output(env, width=36, reply=(b'Skip this call', b'1\n'))
+    assert 'Allowed once' in output and 'AFTER BATCH' in output, output
 print('subagent PTY tests passed')

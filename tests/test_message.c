@@ -9,6 +9,7 @@
 #include "../src/providers/tool_exec.h"
 
 #include <assert.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -342,8 +343,8 @@ static char *capture_tool_output(ClayCommands *commands, const char *name,
 /* Parallel-safe calls run concurrently, in source order, with results that
    keep their order even when one fails. A cancelled call gets no result. */
 typedef struct {
-  int inside;
-  int overlap;
+  atomic_int inside;
+  atomic_int peak;
 } OverlapState;
 
 static ClayJson *parallel_tool(const ClayJson *arguments, void *userdata) {
@@ -367,10 +368,11 @@ static ClayJson *failing_tool(const ClayJson *arguments, void *userdata) {
 static ClayJson *slow_tool(const ClayJson *arguments, void *userdata) {
   (void)arguments;
   OverlapState *state = userdata;
-  state->inside++;
-  if (state->inside > 1) state->overlap = 1;
+  int inside = atomic_fetch_add(&state->inside, 1) + 1;
+  int peak = atomic_load(&state->peak);
+  while (peak < inside && !atomic_compare_exchange_weak(&state->peak, &peak, inside)) {}
   clay_term_sleep_ms(50);
-  state->inside--;
+  atomic_fetch_sub(&state->inside, 1);
   ClayJson *result = clay_json_object();
   clay_json_object_set(result, "ok", clay_json_bool(1));
   return result;
@@ -405,16 +407,26 @@ static void test_parallel_tools(void) {
   ClayToolCallResult slow_results[2] = {0};
   clay_tool_exec_calls(slow_calls, 2, slow_tools, 1, slow_results, NULL,
                        NULL);
-  assert(overlap.overlap);
+  assert(atomic_load(&overlap.peak) == 2);
   for (size_t i = 0; i < 2; i++) clay_json_free(slow_results[i].result);
+
+  ClayToolCall many_calls[CLAY_TOOL_EXEC_MAX_PARALLEL + 2];
+  ClayToolCallResult many_results[CLAY_TOOL_EXEC_MAX_PARALLEL + 2] = {0};
+  size_t count = sizeof(many_calls) / sizeof(*many_calls);
+  atomic_store(&overlap.peak, 0);
+  for (size_t i = 0; i < count; i++) many_calls[i] = slow_calls[0];
+  clay_tool_exec_calls(many_calls, count, slow_tools, 1, many_results, NULL, NULL);
+  assert(atomic_load(&overlap.peak) <= CLAY_TOOL_EXEC_MAX_PARALLEL);
+  for (size_t i = 0; i < count; i++) {
+    assert(many_results[i].result);
+    clay_json_free(many_results[i].result);
+  }
 
   /* Cancellation: a queued call is never started and gets no result. */
   ClayToolCallResult cancelled[2] = {0};
   clay_tool_exec_calls(slow_calls, 2, slow_tools, 1, cancelled, abort_now,
                        NULL);
-  /* The first call may already be in flight when the abort fires; the
-     queued second one must not start. */
-  assert(!cancelled[1].result);
+  assert(!cancelled[0].result && !cancelled[1].result);
   for (size_t i = 0; i < 2; i++) clay_json_free(cancelled[i].result);
 }
 

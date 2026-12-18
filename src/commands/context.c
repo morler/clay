@@ -93,8 +93,9 @@
   "Branches of the work that do not depend on each other go out " \
   "together, in one subagent call: it takes a list of tasks, starts " \
   "them all at once, and returns when the last one is done. Each runs " \
-  "on a fresh agent with your tools but none of this conversation, so " \
-  "its prompt has to carry everything it needs: what to build, any " \
+  "on a fresh agent with no conversation history. Use inspect for independent " \
+  "read-only inquiries and work for one change at a time. Each prompt must " \
+  "carry everything it needs: what to do, any " \
   "contract it must honour, and what its summary should answer. Each " \
   "plans its own work; you do not plan for it, and \"launch the " \
   "subagent\" is not a step in your plan - delegating is how you do a " \
@@ -1268,11 +1269,13 @@ void clay_commands_record_request_usage(ClayCommands *commands,
       .duration_ms = duration_ms,
   };
   if (clay_chat_append_request_usage(commands->chat, &record) != 0) {
-    /* stderr may share the terminal with the live plan. Only the main
-       request owns its cursor; subagents already run with the block settled. */
+    /* stderr may share the transcript cursor. */
+    int subagent = strcmp(record.kind, "subagent") == 0;
     if (strcmp(record.kind, "main") == 0)
       clay_live_block_settle(&commands->plan.block);
+    if (subagent) clay_subagent_terminal_pause(commands);
     fprintf(stderr, "clay: could not append request usage\n");
+    if (subagent) clay_subagent_terminal_resume(commands);
   }
 }
 

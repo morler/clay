@@ -23,7 +23,7 @@ int main(void) {
         ClayApp *app = clay_app_create();
         ClayCommands *c = clay_commands_create(app);
         ClayToolSet set;
-        clay_commands_tools_build(c, &c->plan, &set, 1);
+        clay_commands_tools_build(c, &c->plan, &set, CLAY_TOOLS_MAIN);
         int found = 0;
         for (size_t i = 0; i < set.tools.count; i++) {
             ClayTool *t = clay_array_get((ClayArray *)&set.tools, i);
@@ -207,7 +207,7 @@ int main(void) {
         ClayApp *app = clay_app_create();
         ClayCommands *connected = clay_commands_create(app);
         ClayToolSet set;
-        clay_commands_tools_build(connected, &connected->plan, &set, 1);
+        clay_commands_tools_build(connected, &connected->plan, &set, CLAY_TOOLS_MAIN);
         assert(connected->mcp_servers.count == 1); /* it really connected */
         int gateway_count = 0;
         for (size_t i = 0; i < set.tools.count; i++) {

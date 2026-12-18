@@ -1,7 +1,7 @@
 ---
 id: 164
 title: 子代理 inspect 模式与逐分支可见进度
-status: open
+status: closed
 priority: high
 labels:
     - type:feature
@@ -12,7 +12,9 @@ relations:
     depends-on:
         - 161
 created: "2026-11-23"
-updated: "2026-11-23"
+updated: "2026-12-18"
+closed: "2026-12-18"
+change: kyzmopvzuvnxrzvoqyrwtlqrwmsprwux
 ---
 
 ## 现状

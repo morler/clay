@@ -189,9 +189,8 @@ struct ClayCommands {
   char *notes_block;
   ClayArray tasks; /* ClayBackgroundTask*, background commands this session */
   int next_task_id;
-  /* The spinner row of the tool call running right now, for a long call that
-     wants to report progress on it (see subagent.c). NULL between calls. */
-  ClayTask *active_tool_task;
+  /* Set before starting subagent workers and cleared after joining them. */
+  struct ClaySubagentBatch *subagent_batch;
   /* Held by every tool that changes something (files, checkpoints, undo,
      background tasks, approvals) so parallel subagents cannot interleave in
      the middle of one. Recursive: a gated tool takes it around a permission
@@ -458,11 +457,14 @@ typedef struct {
   ClayArray schemas; /* ClayJson*, owned here */
 } ClayToolSet;
 
-/* `allow_subagent` adds the two tools that only make sense for the agent
-   talking to the user: ask_user and subagent. A subagent gets everything
-   else, so it cannot nest or block on a question. */
+typedef enum {
+  CLAY_TOOLS_WORK,
+  CLAY_TOOLS_MAIN,
+  CLAY_TOOLS_INSPECT,
+} ClayToolSetKind;
+
 void clay_commands_tools_build(ClayCommands *commands, ClayPlan *plan,
-                               ClayToolSet *set, int allow_subagent);
+                               ClayToolSet *set, ClayToolSetKind kind);
 void clay_commands_tools_free(ClayToolSet *set);
 
 /* Rounds of tool calls one agent gets before the provider loop stops and
@@ -556,6 +558,9 @@ void clay_commands_drop_synthetic_messages(ClayJson *messages);
    userdata is a ClayCommands*. */
 ClayJson *subagent_tool(const ClayJson *arguments, void *userdata);
 ClayJson *subagent_schema(void);
+/* Suspend progress and input polling across a worker's terminal output. */
+void clay_subagent_terminal_pause(ClayCommands *commands);
+void clay_subagent_terminal_resume(ClayCommands *commands);
 
 /* Plan/checklist tool (src/commands/message.c). Replaces the plan it was
    built with, wholesale, on each call. userdata is a ClayPlan*. */

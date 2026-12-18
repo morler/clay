@@ -188,6 +188,40 @@ typedef struct {
 } StressMock;
 static StressMock *stress_mock;
 
+static void subagent_inspect_http(const ClayHttpRequest *req) {
+    ClayJson *request = clay_json_parse(req->body, NULL);
+    assert(request && req->on_chunk);
+    ClayJson *tools = clay_json_object_get(request, "tools");
+    int inspect = strstr(req->body, "inspect-fixture") != NULL;
+    if (inspect) {
+        const char *expected[] = {"read", "glob", "grep", "repo_map"};
+        assert(clay_json_array_count(tools) == 4);
+        for (size_t i = 0; i < 4; i++) {
+            ClayJson *fn = clay_json_object_get(clay_json_array_get(tools, i), "function");
+            assert(!strcmp(clay_json_string_value(clay_json_object_get(fn, "name")),
+                           expected[i]));
+        }
+    } else {
+        assert(clay_json_array_count(tools) > 4);
+    }
+    const char *event;
+    if (inspect && !strstr(req->body, "\"role\":\"tool\"")) {
+        event = "data: {\"choices\":[{\"delta\":{\"tool_calls\":["
+            "{\"index\":0,\"id\":\"allowed\",\"function\":{\"name\":\"glob\","
+            "\"arguments\":\"{\\\"pattern\\\":\\\"README.md\\\"}\"}}]}}]}\n\n";
+    } else if (inspect && !strstr(req->body, "\"id\":\"blocked\"")) {
+        event = "data: {\"choices\":[{\"delta\":{\"tool_calls\":["
+            "{\"index\":0,\"id\":\"blocked\",\"function\":{\"name\":\"todowrite\","
+            "\"arguments\":\"{\\\"todos\\\":[{\\\"content\\\":\\\"disallowed\\\","
+            "\\\"status\\\":\\\"completed\\\"}]}\"}}]}}]}\n\n";
+    } else {
+        event = inspect ? "data: {\"choices\":[{\"delta\":{\"content\":\"inspection summary\"}}]}\n\n"
+                        : "data: {\"choices\":[{\"delta\":{\"content\":\"work summary\"}}]}\n\n";
+    }
+    req->on_chunk(event, strlen(event), req->userdata);
+    clay_json_free(request);
+}
+
 static void subagent_budget_http(const ClayHttpRequest *req) {
     const char *body = req->body;
     if (strstr(body, "\"content\":\"budget-a\"")) {
@@ -263,6 +297,11 @@ int __wrap_clay_http_request(const ClayHttpRequest *req, ClayHttpResponse *resp)
         assert(clay_commands_test_credentials_lock_free());
     if (!review_mock) return __real_clay_http_request(req, resp);
     memset(resp, 0, sizeof(*resp));
+    if (review_mock == 25) {
+        resp->status = 200;
+        subagent_inspect_http(req);
+        return 0;
+    }
     if (review_mock == 24) {
         resp->status = 200;
         subagent_exhaust_http(req, resp);
@@ -1340,6 +1379,60 @@ static void stress_assert_transcript(ClayJson *entry, int tool_calls, const char
     assert(saved && strstr(saved, summary));
     clay_json_free(document);
     clay_str_free(&text);
+}
+
+static void test_subagent_inspect(void) {
+    ClayCommands commands;
+    stress_commands_init(&commands);
+    commands.auto_approve[CLAY_PERMISSION_READ] = 1;
+    assert(!setenv("OPENAI_API_KEY", "offline-key", 1));
+    clay_commands_load_provider(&commands, clay_commands_find_provider_type("openai"));
+    commands.selected_provider = "openai";
+    commands.selected_model = "inspect-model";
+    review_mock = 25;
+    ClayJson *result = call(&commands,
+        "{\"tasks\":[{\"description\":\"a\",\"prompt\":\"work-fixture\"},"
+        "{\"description\":\"b\",\"prompt\":\"inspect-fixture\",\"mode\":\"inspect\"}]}");
+    assert(ok(result));
+    const char *output = clay_json_string_value(clay_json_object_get(result, "output"));
+    assert(!strcmp(output, "[a] work summary\n\n[b] inspection summary"));
+    ClayJson *results = clay_json_object_get(result, "results");
+    assert(clay_json_array_count(results) == 2);
+    for (size_t i = 0; i < 2; i++) {
+        ClayJson *entry = clay_json_array_get(results, i);
+        const char *mode = i == 0 ? "work" : "inspect";
+        assert(!strcmp(clay_json_string_value(clay_json_object_get(entry, "mode")), mode));
+        const char *path = clay_json_string_value(clay_json_object_get(entry, "transcript"));
+        ClayStr text;
+        clay_str_init(&text);
+        assert(!clay_term_read_file(path, 1 << 20, &text));
+        ClayJson *doc = clay_json_parse(text.data, NULL);
+        assert(doc && !strcmp(clay_json_string_value(clay_json_object_get(doc, "mode")), mode));
+        size_t count = clay_json_array_count(clay_json_object_get(doc, "tools"));
+        assert(i == 0 ? count > 4 : count == 4);
+        if (i == 1) {
+            ClayJson *messages = clay_json_object_get(doc, "messages");
+            assert(clay_json_array_count(messages) == 7);
+            for (size_t j = 3; j <= 5; j += 2) {
+                ClayJson *msg = clay_json_array_get(messages, j);
+                ClayJson *tool = clay_json_parse(clay_json_string_value(
+                    clay_json_object_get(msg, "content")), NULL);
+                assert(tool);
+                if (j == 3)
+                    assert(ok(tool));
+                else {
+                    assert(clay_json_type(tool) == CLAY_JSON_OBJECT);
+                    assert(!clay_json_object_get(tool, "ok"));
+                }
+                clay_json_free(tool);
+            }
+        }
+        clay_json_free(doc);
+        clay_str_free(&text);
+    }
+    clay_json_free(result);
+    review_mock = 0;
+    stress_commands_free(&commands, "openai");
 }
 
 static void test_subagent_parent_usage(void) {
@@ -2638,6 +2731,7 @@ int main(void) {
     test_subagent_stress_http();
     test_subagent_stress_mixed();
     test_subagent_exhausted_summary();
+    test_subagent_inspect();
 
     ClayCommands commands;
     memset(&commands, 0, sizeof(commands));
@@ -2673,6 +2767,20 @@ int main(void) {
     assert(strstr(error_of(result), "prompt"));
     clay_json_free(result);
 
+    assert(!clay_json_parse("{\"mode\":\"work\\u0000invalid\"}", NULL));
+    const char *invalid_modes[] = {"null", "1", "\"\"", "\"read-only\""};
+    for (size_t i = 0; i < sizeof(invalid_modes) / sizeof(*invalid_modes); i++) {
+        ClayStr json;
+        clay_str_init(&json);
+        clay_str_printf(&json, "{\"tasks\":[{\"description\":\"a\",\"prompt\":\"p\"},"
+                        "{\"description\":\"b\",\"prompt\":\"p\",\"mode\":%s}]}",
+                        invalid_modes[i]);
+        result = call(&commands, json.data);
+        assert(!ok(result) && strstr(error_of(result), "mode"));
+        clay_json_free(result);
+        clay_str_free(&json);
+    }
+
     /* Plan mode refuses before anything is spawned. */
     commands.mode = CLAY_MODE_PLAN;
     result = call(&commands, "{\"tasks\":[{\"description\":\"step one\",\"prompt\":\"do it\"}]}");
@@ -2690,7 +2798,7 @@ int main(void) {
     /* A subagent gets the working tools but neither the user's ear nor the
        ability to spawn more subagents. */
     ClayToolSet delegated;
-    clay_commands_tools_build(&commands, &commands.plan, &delegated, 0);
+    clay_commands_tools_build(&commands, &commands.plan, &delegated, CLAY_TOOLS_WORK);
     assert(has_tool(&delegated, "read"));
     assert(has_tool(&delegated, "shell_exec"));
     assert(has_tool(&delegated, "todowrite"));
@@ -2700,11 +2808,19 @@ int main(void) {
     clay_commands_tools_free(&delegated);
 
     ClayToolSet top;
-    clay_commands_tools_build(&commands, &commands.plan, &top, 1);
+    clay_commands_tools_build(&commands, &commands.plan, &top, CLAY_TOOLS_MAIN);
     assert(has_tool(&top, "subagent"));
     assert(has_tool(&top, "ask_user"));
     assert(top.tools.count == delegated_count + 2);
     clay_commands_tools_free(&top);
+
+    ClayToolSet inspect;
+    commands.mcp_connect_attempted = 0;
+    clay_commands_tools_build(&commands, &commands.plan, &inspect, CLAY_TOOLS_INSPECT);
+    assert(inspect.tools.count == 4 && !commands.mcp_connect_attempted);
+    assert(has_tool(&inspect, "read") && has_tool(&inspect, "glob"));
+    assert(has_tool(&inspect, "grep") && has_tool(&inspect, "repo_map"));
+    clay_commands_tools_free(&inspect);
 
     /* Each run gets its own file under the chat. */
     ClayChat *chat = clay_chat_create("system");

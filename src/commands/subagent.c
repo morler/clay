@@ -12,23 +12,13 @@
    the sandbox rules, the project's conventions, and how to plan. Only what
    is different about being a subagent goes here: the main prompt tells the
    agent it can ask the user and delegate, and neither is true in here. */
-#define CLAY_SUBAGENT_PROMPT_SUFFIX                                            \
-  "\n\nYou are running as a subagent. Another agent, working for the user on " \
-  "a larger job, handed you one branch of it. You start with no history of "   \
-  "that conversation: the task below is everything you were told, so read "    \
-  "the code you need rather than assuming what the rest of the work did.\n\n"  \
-  "Other subagents may be working in parallel on their own branches right "    \
-  "now. Stay inside yours: touch the files your task names and leave the "     \
-  "rest alone, even if you spot something worth fixing - put that in your "    \
-  "summary instead. Your todowrite checklist is private to this run.\n\n"      \
-  "You have no ask_user tool and no way to subagent further: when something "  \
-  "is ambiguous, pick the most reasonable reading, say which assumption you "  \
-  "made, and carry on.\n\n"                                                  \
-  "Do the work - read, edit, run the tests - and end with a plain-text "       \
-  "summary for the agent that called you: what you changed and where, what "   \
-  "you verified and how, anything you could not do, and whatever the rest of " \
-  "the job needs to know. No preamble, no markdown headings, just the facts "  \
-  "it would otherwise have to rediscover."
+#define CLAY_SUBAGENT_PROMPT_SUFFIX                                           \
+  "\n\nYou are a subagent with no parent conversation history. Use the "       \
+  "task below as your brief. You cannot ask the user or delegate. "           \
+  "Inspect means read-only investigation. In work mode, change only your "    \
+  "assigned files and test one change at a time; your checklist is private. " \
+  "Return a plain-text report: what you found or changed, where, what you "    \
+  "verified, and what remains. State any assumptions."
 
 /* The suffix measures with the prompt; the budget test adds it to a subagent's
    fixed cost. Rebuilt on every run, never edited at runtime. */
@@ -69,6 +59,7 @@ typedef struct {
   const char *prompt;
   ClayPlan plan;   /* its own checklist, private to this run */
   ClayStr summary; /* whatever it said after its last tool call */
+  ClayStr activity; /* latest tool name, guarded by the batch lock */
   int tool_calls;
   int finished;
   int exhausted; /* some segment spent its whole round budget */
@@ -78,6 +69,7 @@ typedef struct {
   ClayTokenUsage usage;
   int request_round;
   SubagentBudget budget;
+  const char *mode; /* borrowed from the call's arguments: work or inspect */
   char *transcript;
   pthread_t thread;
 } ClaySubagentRun;
@@ -87,6 +79,10 @@ struct ClaySubagentBatch {
   pthread_mutex_t lock; /* guards what the waiting thread reads mid-flight */
   size_t count;
   int cancelled;
+  int interactive;
+  unsigned int terminal_pauses;
+  ClayLiveBlock block;
+  struct timespec started;
   ClaySubagentRun runs[CLAY_SUBAGENT_MAX_PARALLEL];
 };
 
@@ -97,7 +93,6 @@ static void on_token(const char *text, void *userdata) {
 
 static void on_tool_call(const char *name, const char *arguments_json,
                          void *userdata) {
-  (void)name;
   (void)arguments_json;
   ClaySubagentRun *run = userdata;
   /* Text before a tool call is the model narrating, not its report: only
@@ -105,6 +100,8 @@ static void on_tool_call(const char *name, const char *arguments_json,
   clay_str_clear(&run->summary);
   pthread_mutex_lock(&run->batch->lock);
   run->tool_calls++;
+  clay_str_clear(&run->activity);
+  clay_str_push(&run->activity, name);
   pthread_mutex_unlock(&run->batch->lock);
 }
 
@@ -126,10 +123,16 @@ static void on_usage_details(const ClayTokenUsage *usage, void *userdata) {
 }
 
 static void poll_cancel(ClaySubagentBatch *batch) {
-  if (clay_term_take_think_toggle())
+  if (batch->terminal_pauses) return;
+  if (batch->interactive && clay_term_take_think_toggle() &&
+      clay_thinking_can_toggle()) {
+    clay_live_block_settle(&batch->block);
+    clay_task_render_pause();
     clay_thinking_toggle();
-  int escape = clay_term_take_escape();
-  clay_term_take_pending_escape();
+    clay_task_render_resume();
+  }
+  int escape = batch->interactive && clay_term_take_escape();
+  if (batch->interactive) clay_term_take_pending_escape();
   int interrupt = clay_term_take_interrupt();
   if (escape || interrupt)
     batch->cancelled = 1;
@@ -188,7 +191,7 @@ static ClayJson *subagent_error(const char *message) {
 /* Keeps the whole run under <chat>/subagents/<id>.json: the prompt it was
    given, every message it exchanged, and what it reported back. */
 static char *save_transcript(ClayCommands *commands, const ClaySubagentRun *run,
-                             const ClayJson *messages) {
+                             const ClayJson *messages, const ClayToolSet *tools) {
   char *id = clay_uuid_v4();
   if (!id)
     return NULL;
@@ -198,7 +201,14 @@ static char *save_transcript(ClayCommands *commands, const ClaySubagentRun *run,
     return NULL;
   ClayJson *root = clay_json_object();
   clay_json_object_set(root, "description", clay_json_string(run->description));
+  clay_json_object_set(root, "mode", clay_json_string(run->mode));
   clay_json_object_set(root, "prompt", clay_json_string(run->prompt));
+  ClayJson *names = clay_json_array();
+  for (size_t i = 0; i < tools->tools.count; i++) {
+    const ClayTool *tool = &((const ClayTool *)tools->tools.data)[i];
+    clay_json_array_push(names, clay_json_string(tool->name));
+  }
+  clay_json_object_set(root, "tools", names);
   clay_json_object_set(root, "model",
                        clay_json_string(commands->selected_model
                                             ? commands->selected_model
@@ -249,11 +259,14 @@ static void *run_subagent(void *argument) {
   callbacks.on_usage_details = on_usage_details;
   callbacks.before_request = before_request;
   callbacks.should_abort = should_abort;
+  callbacks.tool_aborted = should_abort;
   callbacks.userdata = run;
   clay_array_init(&run->budget.saved_results, sizeof(ClayCompactedToolResult));
 
   ClayToolSet tools;
-  clay_commands_tools_build(commands, &run->plan, &tools, 0);
+  clay_commands_tools_build(commands, &run->plan, &tools,
+                            strcmp(run->mode, "inspect") == 0
+                                ? CLAY_TOOLS_INSPECT : CLAY_TOOLS_WORK);
   struct timespec started;
   clock_gettime(CLOCK_MONOTONIC, &started);
   /* Shares the chat's cache key: the prefix is the same system prompt, so
@@ -274,7 +287,6 @@ static void *run_subagent(void *argument) {
                                       clay_chat_id(commands->chat), &callbacks,
                                       &plan, &run->exhausted, &forced_summary);
   run->partial = forced_summary;
-  clay_commands_tools_free(&tools);
   struct timespec finished;
   clock_gettime(CLOCK_MONOTONIC, &finished);
 
@@ -286,7 +298,8 @@ static void *run_subagent(void *argument) {
     clay_json_object_set(original->message, "content", original->content);
   }
   clay_array_free(&run->budget.saved_results);
-  run->transcript = save_transcript(commands, run, messages);
+  run->transcript = save_transcript(commands, run, messages, &tools);
+  clay_commands_tools_free(&tools);
   clay_json_free(messages);
   clay_plan_clear(&run->plan);
   clay_array_free(&run->plan.todos);
@@ -297,32 +310,77 @@ static void *run_subagent(void *argument) {
   return NULL;
 }
 
-/* Keeps the tool's spinner row pointed at how the branches are doing. */
-static void report_progress(ClaySubagentBatch *batch) {
-  size_t done = 0;
-  int tool_calls = 0;
-  const char *running = NULL;
+/* The batch lock protects both the drawing and the terminal handoff. */
+void clay_subagent_terminal_pause(ClayCommands *commands) {
+  ClaySubagentBatch *batch = commands->subagent_batch;
+  if (!batch || !batch->interactive) return;
   pthread_mutex_lock(&batch->lock);
-  for (size_t i = 0; i < batch->count; i++) {
-    tool_calls += batch->runs[i].tool_calls;
-    if (batch->runs[i].finished)
-      done++;
-    else if (!running)
-      running = batch->runs[i].description;
-  }
+  batch->terminal_pauses++;
+  clay_live_block_settle(&batch->block);
   pthread_mutex_unlock(&batch->lock);
-  if (batch->count == 1) {
-    clay_task_relabel(batch->commands->active_tool_task,
-                      "Delegating: %s %s(%d tool calls)%s",
-                      batch->runs[0].description, clay_color(CLAY_GRAY),
-                      tool_calls, clay_color(CLAY_RESET));
+}
+
+void clay_subagent_terminal_resume(ClayCommands *commands) {
+  ClaySubagentBatch *batch = commands->subagent_batch;
+  if (!batch || !batch->interactive) return;
+  pthread_mutex_lock(&batch->lock);
+  if (--batch->terminal_pauses == 0)
+    clay_term_raw_enable();
+  pthread_mutex_unlock(&batch->lock);
+}
+
+static int run_ok(const ClaySubagentRun *run) {
+  return run->rc == 0 && !run->partial && run->summary.len > 0;
+}
+
+static void append_single_line(ClayStr *out, const char *text) {
+  for (const unsigned char *p = (const unsigned char *)text; *p; p++)
+    clay_str_push_char(out, *p < 0x20 || *p == 0x7f ? ' ' : (char)*p);
+}
+
+static void report_progress(ClaySubagentBatch *batch, int done) {
+  if (batch->terminal_pauses) return;
+  if (!done && clay_live_block_capacity() < batch->count) {
+    clay_live_block_settle(&batch->block);
     return;
   }
-  clay_task_relabel(batch->commands->active_tool_task,
-                    "Delegating %zu branches: %s%zu done, %d tool calls%s %s·%s %s",
-                    batch->count, clay_color(CLAY_GRAY), done, tool_calls,
-                    clay_color(CLAY_RESET), clay_color(CLAY_GRAY),
-                    clay_color(CLAY_RESET), running ? running : "collecting");
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  double elapsed = (double)(now.tv_sec - batch->started.tv_sec) +
+                   (double)(now.tv_nsec - batch->started.tv_nsec) / 1e9;
+  ClayStr rows[CLAY_SUBAGENT_MAX_PARALLEL];
+  for (size_t i = 0; i < batch->count; i++) {
+    const ClaySubagentRun *run = &batch->runs[i];
+    const char *icon = CLAY_ICON_ACTIVE;
+    const char *color = CLAY_YELLOW;
+    if (run->finished) {
+      if (run->rc == 1) {
+        icon = "-";
+        color = CLAY_GRAY;
+      } else if (run_ok(run)) {
+        icon = CLAY_ICON_CHECK;
+        color = CLAY_GREEN;
+      } else {
+        icon = CLAY_ICON_CROSS;
+        color = CLAY_RED;
+      }
+    }
+    clay_str_init(&rows[i]);
+    clay_str_printf(&rows[i], "  %s%s%s ",
+                    batch->interactive ? clay_color(color) : "", icon,
+                    batch->interactive ? clay_color(CLAY_RESET) : "");
+    append_single_line(&rows[i], run->description);
+    clay_str_push(&rows[i], " · ");
+    if (run->activity.len)
+      append_single_line(&rows[i], run->activity.data);
+    else if (run->finished)
+      clay_str_push(&rows[i], run->rc == 1 ? "Cancelled" : "No tool calls");
+    else
+      clay_str_push(&rows[i], "Thinking");
+    clay_str_printf(&rows[i], " (%.1fs)", run->finished ? run->seconds : elapsed);
+  }
+  clay_live_block_draw(&batch->block, rows, batch->count);
+  for (size_t i = 0; i < batch->count; i++) clay_str_free(&rows[i]);
 }
 
 ClayJson *subagent_tool(const ClayJson *arguments, void *userdata) {
@@ -340,6 +398,14 @@ ClayJson *subagent_tool(const ClayJson *arguments, void *userdata) {
       return subagent_error("every task needs a description");
     if (!*clay_json_string_value(clay_json_object_get(task, "prompt")))
       return subagent_error("every task needs a prompt");
+    const ClayJson *mode = clay_json_object_get(task, "mode");
+    if (mode) {
+      if (clay_json_type(mode) != CLAY_JSON_STRING)
+        return subagent_error("mode must be the string \"work\" or \"inspect\"");
+      const char *value = clay_json_string_value(mode);
+      if (strcmp(value, "work") && strcmp(value, "inspect"))
+        return subagent_error("mode must be \"work\" or \"inspect\"");
+    }
   }
   if (commands->mode == CLAY_MODE_PLAN)
     return subagent_error(
@@ -350,8 +416,10 @@ ClayJson *subagent_tool(const ClayJson *arguments, void *userdata) {
     return subagent_error("no active chat to record the runs in");
 
   ClaySubagentBatch *batch = calloc(1, sizeof(*batch));
+  if (!batch) return subagent_error("could not allocate the subagent batch");
   batch->commands = commands;
   batch->count = count;
+  batch->interactive = clay_term_is_interactive();
   pthread_mutex_init(&batch->lock, NULL);
   for (size_t i = 0; i < count; i++) {
     const ClayJson *task = clay_json_array_get(tasks, i);
@@ -360,13 +428,19 @@ ClayJson *subagent_tool(const ClayJson *arguments, void *userdata) {
     run->description =
         clay_json_string_value(clay_json_object_get(task, "description"));
     run->prompt = clay_json_string_value(clay_json_object_get(task, "prompt"));
+    const ClayJson *mode = clay_json_object_get(task, "mode");
+    run->mode = mode ? clay_json_string_value(mode) : "work";
     clay_str_init(&run->summary);
+    clay_str_init(&run->activity);
     clay_array_init(&run->plan.todos, sizeof(ClayTodoItem));
   }
 
   /* Workers can open prompts and expand reasoning, changing the cursor by
      an unknown number of rows. Forget the drawing before handing it off. */
   clay_live_block_settle(&commands->plan.block);
+  if (batch->interactive) clay_term_raw_enable();
+  commands->subagent_batch = batch;
+  clock_gettime(CLOCK_MONOTONIC, &batch->started);
 
   /* All of them start at once: the wall clock is dominated by the model
      thinking, so branches that touch different files overlap almost
@@ -381,10 +455,10 @@ ClayJson *subagent_tool(const ClayJson *arguments, void *userdata) {
   for (size_t i = started; i < count; i++) {
     batch->runs[i].finished = 1;
     batch->runs[i].rc = -1;
+    clay_array_free(&batch->runs[i].plan.todos);
   }
 
   for (;;) {
-    report_progress(batch);
     size_t done = 0;
     pthread_mutex_lock(&batch->lock);
     for (size_t i = 0; i < count; i++)
@@ -393,6 +467,7 @@ ClayJson *subagent_tool(const ClayJson *arguments, void *userdata) {
     /* Stop polling at the first observation that all workers finished. */
     if (done < count)
       poll_cancel(batch);
+    report_progress(batch, done == count);
     pthread_mutex_unlock(&batch->lock);
     if (done == count)
       break;
@@ -400,6 +475,8 @@ ClayJson *subagent_tool(const ClayJson *arguments, void *userdata) {
   }
   for (size_t i = 0; i < started; i++)
     pthread_join(batch->runs[i].thread, NULL);
+  commands->subagent_batch = NULL;
+  clay_live_block_settle(&batch->block);
 
   ClayJson *result = clay_json_object();
   ClayJson *results = clay_json_array();
@@ -414,7 +491,7 @@ ClayJson *subagent_tool(const ClayJson *arguments, void *userdata) {
       reported++;
       summary_bytes += run->summary.len;
     }
-    if (run->rc == 0 && !run->partial && run->summary.len > 0)
+    if (run_ok(run))
       succeeded++;
   }
   size_t share = summary_bytes > CLAY_SUBAGENT_SUMMARY_LIMIT
@@ -423,11 +500,12 @@ ClayJson *subagent_tool(const ClayJson *arguments, void *userdata) {
   ClayTokenUsage usage = {0};
   for (size_t i = 0; i < count; i++) {
     ClaySubagentRun *run = &batch->runs[i];
-    int ok = run->rc == 0 && !run->partial && run->summary.len > 0;
+    int ok = run_ok(run);
     clay_token_usage_add(&usage, &run->usage);
     ClayJson *entry = clay_json_object();
     clay_json_object_set(entry, "description",
                          clay_json_string(run->description));
+    clay_json_object_set(entry, "mode", clay_json_string(run->mode));
     clay_json_object_set(entry, "ok", clay_json_bool(ok));
     clay_json_object_set(entry, "tool_calls",
                          clay_json_number(run->tool_calls));
@@ -463,6 +541,7 @@ ClayJson *subagent_tool(const ClayJson *arguments, void *userdata) {
       clay_str_push(&output, " […]");
     }
     clay_str_free(&run->summary);
+    clay_str_free(&run->activity);
     free(run->transcript);
   }
   clay_commands_add_subagent_usage(commands, &usage);
@@ -494,9 +573,22 @@ ClayJson *subagent_schema(void) {
           "The full brief: what to build, which files are this branch's, any "
           "contract it must honour, and what its summary should answer. It "
           "cannot ask you anything once it starts."));
+  ClayJson *mode = clay_json_object();
+  clay_json_object_set(mode, "type", clay_json_string("string"));
+  ClayJson *mode_enum = clay_json_array();
+  clay_json_array_push(mode_enum, clay_json_string("work"));
+  clay_json_array_push(mode_enum, clay_json_string("inspect"));
+  clay_json_object_set(mode, "enum", mode_enum);
+  clay_json_object_set(
+      mode, "description",
+      clay_json_string(
+          "\"work\" (default) makes one change at a time; \"inspect\" is "
+          "an independent read-only investigation with read, grep, glob and "
+          "repo_map only."));
   ClayJson *task_properties = clay_json_object();
   clay_json_object_set(task_properties, "description", description);
   clay_json_object_set(task_properties, "prompt", prompt);
+  clay_json_object_set(task_properties, "mode", mode);
   ClayJson *task_required = clay_json_array();
   clay_json_array_push(task_required, clay_json_string("description"));
   clay_json_array_push(task_required, clay_json_string("prompt"));

@@ -116,9 +116,11 @@ static void run_auto_test(ClayCommands *commands, ClayJson *result) {
   if (!clay_json_bool_value(clay_json_object_get(result, "ok")))
     return;
 
-  if (commands->auto_test_choice != CLAY_AUTO_TEST_DENIED)
-    clay_live_block_settle(&commands->plan.block);
+  if (commands->auto_test_choice == CLAY_AUTO_TEST_DENIED)
+    return;
+  clay_live_block_settle(&commands->plan.block);
   if (commands->auto_test_choice == CLAY_AUTO_TEST_UNASKED) {
+    clay_subagent_terminal_pause(commands);
     ClayStr question;
     clay_str_init(&question);
     clay_str_printf(
@@ -129,6 +131,7 @@ static void run_auto_test(ClayCommands *commands, ClayJson *result) {
     clay_str_free(&question);
     commands->auto_test_choice =
         allow ? CLAY_AUTO_TEST_ALLOWED : CLAY_AUTO_TEST_DENIED;
+    clay_subagent_terminal_resume(commands);
   }
   if (commands->auto_test_choice != CLAY_AUTO_TEST_ALLOWED)
     return;
@@ -152,6 +155,7 @@ static void run_auto_test(ClayCommands *commands, ClayJson *result) {
   free(workspace_dir);
   free(scratch_dir);
 
+  clay_subagent_terminal_pause(commands);
   if (rc == 0 && exit_code == 0) {
     clay_app_task_success(commands->app, task, "passed");
   } else {
@@ -163,6 +167,7 @@ static void run_auto_test(ClayCommands *commands, ClayJson *result) {
                          clay_json_string(output.data));
   }
   clay_str_free(&output);
+  clay_subagent_terminal_resume(commands);
 }
 
 static ClayJson *denied_result(void) {
@@ -1498,7 +1503,7 @@ static void on_tool_call(const char *name, const char *arguments_json,
   collapse_thinking(stream);
   close_response_for_tool(stream);
   clay_str_clear(&stream->response);
-  if (clay_term_is_interactive())
+  if (clay_term_is_interactive() && strcmp(name, "subagent") != 0)
     clay_term_raw_disable();
   const char *detail_key = tool_detail_key(name);
   ClayJson *args = detail_key && arguments_json
@@ -1548,7 +1553,6 @@ static void on_tool_call(const char *name, const char *arguments_json,
     stream->tool_group_arrived = 1;
   }
   stream->tool_task = clay_task_start("%s", label.data);
-  stream->commands->active_tool_task = stream->tool_task;
   /* Show what the running step is doing in the transcript block. */
   ClayTodoItem *step = NULL;
   for (size_t i = 0; i < stream->commands->plan.todos.count; i++) {
@@ -1648,7 +1652,6 @@ static void on_tool_result(const char *name, const ClayJson *result,
     }
     clay_str_free(&label);
     stream->tool_task = NULL;
-    stream->commands->active_tool_task = NULL;
   } else
     clay_sayc(ok ? CLAY_GRAY : CLAY_RED, "%s: %s", ok ? "Executed" : "Failed",
               name);
@@ -1792,10 +1795,45 @@ static void add_parallel_tool(ClayToolSet *set, const char *name,
   clay_array_push_val(&set->tools, &tool);
 }
 
+static void add_read_tool(ClayToolSet *set, ClayCommands *commands) {
+  add_parallel_tool(set, "read",
+           "Reads one or more files from the workspace, with line numbers. Pass "
+           "every file you need in one call via paths[], each with optional "
+           "offset/limit. Prefer this over shell_exec for reading files.",
+           clay_fs_tool_read_schema(), read_tool_gated, commands);
+}
+
+static void add_glob_tool(ClayToolSet *set, ClayCommands *commands) {
+  add_parallel_tool(set, "glob",
+           "Lists files in the workspace whose path matches a wildcard pattern.",
+           clay_fs_tool_glob_schema(), glob_tool_gated, commands);
+}
+
+static void add_grep_tool(ClayToolSet *set, ClayCommands *commands) {
+  add_parallel_tool(set, "grep",
+           "Searches file contents in the workspace for a regular expression. "
+           "Pass several files or directories via paths[] in one call.",
+           clay_fs_tool_grep_schema(), grep_tool_gated, commands);
+}
+
+static void add_repo_map_tool(ClayToolSet *set, ClayCommands *commands) {
+  add_parallel_tool(set, "repo_map",
+           "Lists the workspace's top-level definitions (functions, classes, "
+           "structs, ...) ranked by how often they are referenced.",
+           clay_fs_tool_repo_map_schema(), clay_fs_tool_repo_map, commands);
+}
+
 void clay_commands_tools_build(ClayCommands *commands, ClayPlan *plan,
-                               ClayToolSet *set, int allow_subagent) {
+                               ClayToolSet *set, ClayToolSetKind kind) {
   clay_array_init(&set->tools, sizeof(ClayTool));
   clay_array_init(&set->schemas, sizeof(ClayJson *));
+  if (kind == CLAY_TOOLS_INSPECT) {
+    add_read_tool(set, commands);
+    add_glob_tool(set, commands);
+    add_grep_tool(set, commands);
+    add_repo_map_tool(set, commands);
+    return;
+  }
   add_tool(set, "shell_exec",
            "Runs a shell command in the current workspace and returns stdout, "
            "stderr, and exit status.",
@@ -1812,11 +1850,7 @@ void clay_commands_tools_build(ClayCommands *commands, ClayPlan *plan,
            "Replaces this chat's short-term scratchpad, shown alongside the "
            "conversation every turn.",
            remember_schema(), remember_tool, commands);
-  add_parallel_tool(set, "read",
-           "Reads one or more files from the workspace, with line numbers. Pass "
-           "every file you need in one call via paths[], each with optional "
-           "offset/limit. Prefer this over shell_exec for reading files.",
-           clay_fs_tool_read_schema(), read_tool_gated, commands);
+  add_read_tool(set, commands);
   add_tool(set, "write",
            "Creates or overwrites a file in the workspace with the given content.",
            clay_fs_tool_write_schema(), write_tool_checkpointed, commands);
@@ -1825,21 +1859,13 @@ void clay_commands_tools_build(ClayCommands *commands, ClayPlan *plan,
            "replacements via edits[] in one call. Prefer this over "
            "shell_exec/sed for edits.",
            clay_fs_tool_edit_schema(), edit_tool_checkpointed, commands);
-  add_parallel_tool(set, "glob",
-           "Lists files in the workspace whose path matches a wildcard pattern.",
-           clay_fs_tool_glob_schema(), glob_tool_gated, commands);
-  add_parallel_tool(set, "grep",
-           "Searches file contents in the workspace for a regular expression. "
-           "Pass several files or directories via paths[] in one call.",
-           clay_fs_tool_grep_schema(), grep_tool_gated, commands);
+  add_glob_tool(set, commands);
+  add_grep_tool(set, commands);
   add_tool(set, "todowrite",
            "Writes the full task plan, shown to the user as a checklist. Use for "
            "any multi-step task.",
            todowrite_schema(), todowrite_tool, plan);
-  add_parallel_tool(set, "repo_map",
-           "Lists the workspace's top-level definitions (functions, classes, "
-           "structs, ...) ranked by how often they are referenced.",
-           clay_fs_tool_repo_map_schema(), clay_fs_tool_repo_map, commands);
+  add_repo_map_tool(set, commands);
   add_tool(set, "skill",
            "Loads one skill's full instructions by name from the index in your "
            "system prompt. Call it before starting a task a skill covers.",
@@ -1863,7 +1889,7 @@ void clay_commands_tools_build(ClayCommands *commands, ClayPlan *plan,
 
   /* A subagent gets everything except the two tools that only make sense
      for the agent talking to the user. */
-  if (allow_subagent) {
+  if (kind == CLAY_TOOLS_MAIN) {
     add_tool(set, "ask_user",
              "Asks the user one question in their terminal, with options to "
              "pick from, and returns their answer. Use it when an unknown "
@@ -1871,8 +1897,9 @@ void clay_commands_tools_build(ClayCommands *commands, ClayPlan *plan,
              ask_user_schema(), ask_user_tool, commands);
     add_tool(set, "subagent",
              "Hands one or more independent branches of a larger job to fresh "
-             "agents that start with no conversation history, work in "
-             "parallel, and return summaries. For big multi-part work only.",
+             "agents that start with no conversation history. Use inspect "
+             "for independent read-only inquiries, or work for one change "
+             "at a time. Returns summaries in task order.",
              subagent_schema(), subagent_tool, commands);
   }
   clay_commands_connect_mcp_servers(commands);
@@ -2043,7 +2070,7 @@ int clay_commands_run_message(ClayCommands *commands, const char *input) {
   show_thinking(&stream);
   clay_app_set_state(commands->app, CLAY_APP_BUSY);
   ClayToolSet tools;
-  clay_commands_tools_build(commands, &commands->plan, &tools, 1);
+  clay_commands_tools_build(commands, &commands->plan, &tools, CLAY_TOOLS_MAIN);
   if (clay_term_is_interactive())
     clay_term_raw_enable();
   int exhausted = 0, forced_summary = 0;
@@ -2053,7 +2080,6 @@ int clay_commands_run_message(ClayCommands *commands, const char *input) {
     clay_term_raw_disable();
   if (stream.tool_task) {
     clay_task_fail(stream.tool_task, "");
-    commands->active_tool_task = NULL;
   }
   clay_commands_tools_free(&tools);
   on_tool_group_settle(&stream);

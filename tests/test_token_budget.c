@@ -56,7 +56,7 @@ extern const char *clay_subagent_prompt_suffix(void);
    provider receives, without the JSON framing around it. */
 static void append_tools_json(ClayCommands *commands, ClayStr *out) {
     ClayToolSet set;
-    clay_commands_tools_build(commands, &commands->plan, &set, 1);
+    clay_commands_tools_build(commands, &commands->plan, &set, CLAY_TOOLS_MAIN);
     for (size_t i = 0; i < set.tools.count; i++) {
         ClayTool *tool = clay_array_get((ClayArray *)&set.tools, i);
         ClayStr parameters;
@@ -194,7 +194,8 @@ int main(void) {
 
     for (int with_tools = 1; with_tools >= 0; with_tools--) {
         ClayToolSet set;
-        clay_commands_tools_build(commands, &commands->plan, &set, with_tools);
+        clay_commands_tools_build(commands, &commands->plan, &set,
+                                  with_tools ? CLAY_TOOLS_MAIN : CLAY_TOOLS_WORK);
         size_t tools = serialized_tool_bytes(&set, 0);
         printf("%s: %zu tools, %zu bytes of schemas\n",
                with_tools ? "main agent" : "subagent", set.tools.count, tools);
@@ -227,7 +228,7 @@ int main(void) {
     }
 
     ClayToolSet set;
-    clay_commands_tools_build(commands, &commands->plan, &set, 1);
+    clay_commands_tools_build(commands, &commands->plan, &set, CLAY_TOOLS_MAIN);
     const char *base_prompt = clay_commands_system_prompt_base();
     size_t prompt = strlen(base_prompt);
     assert(strstr(base_prompt, "# Round economy"));
@@ -249,7 +250,7 @@ int main(void) {
        hurts subagents must still fail. */
     {
         ClayToolSet subagent_tools;
-        clay_commands_tools_build(commands, &commands->plan, &subagent_tools, 0);
+        clay_commands_tools_build(commands, &commands->plan, &subagent_tools, CLAY_TOOLS_WORK);
         size_t subagent_bytes = serialized_tool_bytes(&subagent_tools, 0);
         clay_commands_tools_free(&subagent_tools);
         const char *suffix = clay_subagent_prompt_suffix();

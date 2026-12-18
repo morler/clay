@@ -74,7 +74,7 @@ static void report_mcp_fixtures(ClayApp *app, ToolBytes baseline) {
         ClayCommands *commands = clay_commands_create(app);
         assert(commands);
         ClayToolSet set;
-        clay_commands_tools_build(commands, &commands->plan, &set, 1);
+        clay_commands_tools_build(commands, &commands->plan, &set, CLAY_TOOLS_MAIN);
         assert(commands->mcp_servers.count == count);
         for (size_t j = 0; j < count; j++) {
             ClayMcpServer **server = clay_array_get(&commands->mcp_servers, j);
@@ -135,7 +135,7 @@ int main(void) {
     assert(commands);
 
     ClayToolSet set;
-    clay_commands_tools_build(commands, &commands->plan, &set, 1);
+    clay_commands_tools_build(commands, &commands->plan, &set, CLAY_TOOLS_MAIN);
     ToolBytes baseline = measure_tools(&set);
     printf("tools: %zu\n", set.tools.count);
 

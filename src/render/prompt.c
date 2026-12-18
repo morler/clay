@@ -811,6 +811,7 @@ static int select_fallback(const char *question, const ClayChoice *options, int 
 
 int clay_prompt_select(const char *question, const ClayChoice *options, int count, int default_index) {
     if (!clay_term_is_interactive() || clay_term_width() < 40) {
+        clay_term_raw_disable();
         return select_fallback(question, options, count, default_index);
     }
 
@@ -878,16 +879,20 @@ static void print_choice_row(const ClayChoice *choices, int count, int allow_cus
     }
 
     const ClayChoice *choice = &choices[index];
+    int room = clay_term_width() - 3; /* two-cell prefix, no wrap-pending */
     if (index == selected) {
-        printf("%s%s\xe2\x9d\xaf %s%s", clay_color(CLAY_ORANGE), clay_color(CLAY_BOLD), choice->title, clay_color(CLAY_RESET));
+        printf("%s%s\xe2\x9d\xaf ", clay_color(CLAY_ORANGE), clay_color(CLAY_BOLD));
     } else {
-        printf("  %s%s%s", clay_color(CLAY_WHITE), choice->title, clay_color(CLAY_RESET));
+        printf("  %s", clay_color(CLAY_WHITE));
     }
+    int used = (int)clay_term_write_clipped(choice->title, room);
+    fputs(clay_color(CLAY_RESET), stdout);
 
-    if (choice->desc) {
-        int pad = title_width - (int)clay_utf8_width(choice->title);
-        for (int i = 0; i < pad; i++) fputc(' ', stdout);
-        printf("  %s%s%s", clay_color(CLAY_GRAY), choice->desc, clay_color(CLAY_RESET));
+    if (choice->desc && room > title_width + 2) {
+        for (int i = used; i < title_width + 2; i++) fputc(' ', stdout);
+        fputs(clay_color(CLAY_GRAY), stdout);
+        clay_term_write_clipped(choice->desc, room - title_width - 2);
+        fputs(clay_color(CLAY_RESET), stdout);
     }
 }
 
@@ -937,6 +942,7 @@ int clay_prompt_choice(const char *question, const ClayChoice *choices, int coun
        narrow terminal so long titles/descriptions can wrap naturally rather
        than making the raw-mode cursor drift. */
     if (!clay_term_is_interactive() || clay_term_width() < 40) {
+        clay_term_raw_disable();
         return choice_fallback(question, choices, count, allow_custom, custom_out);
     }
 
@@ -1005,15 +1011,20 @@ int clay_prompt_choice(const char *question, const ClayChoice *choices, int coun
 
 void clay_prompt_choice_compact_result(const char *result, int count, int allow_custom) {
     if (!clay_term_is_interactive() || count <= 0) return;
+    if (clay_term_width() < 40) {
+        printf("%s\n", result ? result : "");
+        fflush(stdout);
+        return;
+    }
 
     int rows = count + (allow_custom ? 1 : 0);
-    /* choice() leaves the cursor on the row immediately below the widget. */
-    clay_term_cursor_up(rows + 1);
-    for (int row = 0; row <= rows; row++) {
-        clay_term_clear_line();
-        if (row < rows) clay_term_cursor_down(1);
-    }
+    /* The question may wrap. Replace only the fixed-height option rows. */
     clay_term_cursor_up(rows);
+    for (int row = 0; row < rows; row++) {
+        clay_term_clear_line();
+        if (row + 1 < rows) clay_term_cursor_down(1);
+    }
+    clay_term_cursor_up(rows - 1);
     printf("%s%s%s %s\n", clay_color(CLAY_GREEN), CLAY_ICON_CHECK,
            clay_color(CLAY_RESET), result ? result : "");
     fflush(stdout);

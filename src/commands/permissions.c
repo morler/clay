@@ -161,6 +161,7 @@ int clay_permissions_check(ClayCommands *commands, ClayPermissionCategory catego
     };
     /* A permission prompt can wrap or scroll by an unknown number of rows. */
     clay_live_block_settle(&commands->plan.block);
+    clay_subagent_terminal_pause(commands);
     clay_term_notify("Clay permission required", question.data);
     int index = clay_app_choice(commands->app, question.data, OPTIONS, 3, 0, NULL);
     const char *result = index == 0 ? "Allowed once" :
@@ -168,6 +169,7 @@ int clay_permissions_check(ClayCommands *commands, ClayPermissionCategory catego
     clay_task_render_pause();
     clay_prompt_choice_compact_result(result, 3, 0);
     clay_task_render_resume();
+    clay_subagent_terminal_resume(commands);
     clay_str_free(&question);
 
     if (index == 1) {

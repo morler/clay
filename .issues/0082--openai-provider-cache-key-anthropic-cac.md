@@ -10,8 +10,10 @@ labels:
 relations:
     blocks:
         - 76
+    related-to:
+        - 173
 created: "2026-11-17"
-updated: "2026-11-20"
+updated: "2026-12-18"
 ---
 
 现状：只有 provider id 为 openai 时设置 prompt_cache_key（src/commands/context.c:1678-1680，src/providers/openai.c:588-590），grok 用 x-grok-conv-id 头（context.c:1680-1682）；OpenRouter/Groq/DeepSeek/Mistral/Together/custom 完全依赖供应商自动缓存。Codex 已经发送 prompt_cache_key（context.c:1632 调 clay_openai_codex_set_prompt_cache_key，openai_codex.c:733-735），不要重复添加。

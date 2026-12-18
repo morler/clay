@@ -6,8 +6,11 @@ priority: medium
 labels:
     - source:lif
     - type:bug
+relations:
+    related-to:
+        - 171
 created: "2026-11-17"
-updated: "2026-11-17"
+updated: "2026-12-18"
 ---
 
 修复 Ctrl-O 阻塞取消及跨批次取消残留，增加可控终端输入测试。

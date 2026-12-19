@@ -3,12 +3,24 @@
    cc $(find build -name '*.o' ! -path 'build/tests*' ! -path 'build/main.o' ! -path 'build/commands/message.o') /tmp/clay-test-message.o -o /tmp/clay-test-message -lcurl -lpthread
    /tmp/clay-test-message
 */
+#include "clay/checkpoint.h"
+#include "clay/sandbox.h"
+
+static int test_checkpoint_save(const char *, const char *, const char *);
+static int test_sandbox_exec(const ClaySandboxConfig *, const char *, ClayStr *, size_t,
+                             const ClayExecOptions *, ClayExecResult *);
+
 #define clay_commands_run_completion test_run_completion
+#define clay_sandbox_exec test_sandbox_exec
+#define clay_checkpoint_save test_checkpoint_save
 #include "../src/commands/message.c"
+#undef clay_checkpoint_save
+#undef clay_sandbox_exec
 #undef clay_commands_run_completion
 #include "../src/providers/tool_exec.h"
 
 #include <assert.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -21,6 +33,56 @@ static int collapsed_once;
 static int sse_error;
 static int usage_reports;
 static const char *partial_saved;
+
+/* Keep the real approval path, but count launches at the execution seam. */
+static const char approval_command[] = "clay-test-approval-fixture";
+static const char approval_output[] = "fixture-private-output-731";
+static struct {
+  int active, cancel, exit_code, runs;
+  ClayJson *result;
+} approval;
+
+static int test_checkpoint_save(const char *dir, const char *workspace, const char *label) {
+  if (approval.active) {
+    assert(strcmp(label, approval_command) == 0);
+    return 0;
+  }
+  return clay_checkpoint_save(dir, workspace, label);
+}
+
+static int test_sandbox_exec(const ClaySandboxConfig *config, const char *command,
+                      ClayStr *output, size_t limit, const ClayExecOptions *options,
+                      ClayExecResult *result) {
+  if (!approval.active)
+    return clay_sandbox_exec(config, command, output, limit, options, result);
+  assert(strcmp(command, approval_command) == 0);
+  approval.runs++;
+  result->exit_code = approval.exit_code;
+  clay_str_push(output, approval_output);
+  return 0;
+}
+
+static int complete_approval_call(const ClayToolSet *tools,
+                                  const ClayOpenAICallbacks *callbacks) {
+  const ClayToolCall call = {"shell_exec", "{\"command\":\"clay-test-approval-fixture\"}", 0};
+  ClayToolCallResult outcome = {0};
+  callbacks->on_tool_call(call.name, call.arguments, callbacks->userdata);
+  /* Poll the real interrupt callback only when the fixture queues a cancel.
+     Otherwise the terminal key poll would consume scripted approval input. */
+  if (approval.cancel) assert(raise(SIGINT) == 0);
+  clay_tool_exec_calls(&call, 1, tools->tools.data, tools->tools.count, &outcome,
+                       approval.cancel ? callbacks->tool_aborted : NULL,
+                       callbacks->userdata);
+  assert((outcome.result == NULL) == approval.cancel);
+  approval.result = outcome.result;
+  if (!approval.result) {
+    approval.result = clay_json_object();
+    clay_json_object_set(approval.result, "ok", clay_json_bool(0));
+    clay_json_object_set(approval.result, "error", clay_json_string("cancelled"));
+  }
+  callbacks->on_tool_result(call.name, approval.result, callbacks->userdata);
+  return approval.cancel ? 1 : 0;
+}
 
 /* Scripted provider runs for the segment tests. A turn can call the
    completion helper more than once, and each call has to see what the
@@ -49,6 +111,7 @@ int test_run_completion(ClayCommands *commands, ClayJson *messages,
                         const ClayToolSet *tools, int max_rounds,
                         const char *cache_key, const ClayOpenAICallbacks *callbacks) {
   (void)cache_key;
+  if (approval.active) return complete_approval_call(tools, callbacks);
   int result = completion_result;
   if (scripted) {
     int index = scripted_index++;
@@ -582,6 +645,86 @@ static void remove_chat_files(ClayCommands *commands, const char *home) {
   rmdir(path);
 }
 
+static void test_tool_approval(ClayCommands *commands, FILE *capture, const char *home) {
+  const struct {
+    const char *answer;
+    int cancel, exit_code, runs;
+    const char *status;
+  } cases[] = {
+      {"1\n", 0, 0, 1, NULL},
+      {"3\n", 0, 0, 0, "denied by the user"},
+      {"1\n", 1, 0, 0, "cancelled"},
+      {"1\n", 0, 7, 1, "exit 7"},
+  };
+  const ClaySandboxMode old_mode = commands->sandbox_mode;
+  const int old_auto = commands->sandbox_auto_approve;
+  const int old_exec = commands->auto_approve[CLAY_PERMISSION_EXEC_ALL];
+  commands->sandbox_mode = CLAY_SANDBOX_MODE_UNLEASHED;
+  commands->sandbox_auto_approve = 0;
+  commands->auto_approve[CLAY_PERMISSION_EXEC_ALL] = 0;
+  clay_term_init();
+
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    int input[2];
+    assert(pipe(input) == 0);
+    assert(write(input[1], cases[i].answer, 2) == 2);
+    close(input[1]);
+    int saved = dup(STDIN_FILENO);
+    assert(saved >= 0 && dup2(input[0], STDIN_FILENO) >= 0);
+    close(input[0]);
+    clearerr(stdin);
+
+    fflush(stdout);
+    off_t start = lseek(STDOUT_FILENO, 0, SEEK_CUR);
+    approval.active = 1;
+    approval.cancel = cases[i].cancel;
+    approval.exit_code = cases[i].exit_code;
+    approval.runs = 0;
+    assert(clay_commands_run_message(commands, "Run the approval fixture") == !approval.cancel);
+    approval.active = 0;
+    if (approval.runs != cases[i].runs) {
+      char *trace = read_stdout_since(capture, start);
+      fprintf(stderr, "approval case %zu: got %d, expected %d:\n%s\n", i,
+              approval.runs, cases[i].runs, trace);
+      free(trace);
+    }
+    assert(approval.runs == cases[i].runs);
+    assert(dup2(saved, STDIN_FILENO) >= 0);
+    close(saved);
+    clearerr(stdin);
+
+    assert(approval.result);
+    assert(clay_json_bool_value(clay_json_object_get(approval.result, "ok")) ==
+           (cases[i].status == NULL));
+    char *ui = read_stdout_since(capture, start);
+    assert(!strstr(ui, approval_output));
+    assert((strstr(ui, "Allow once") != NULL) == !approval.cancel);
+    assert((strstr(ui, "Operation aborted by user.") != NULL) == approval.cancel);
+    if (cases[i].status) assert(strstr(ui, cases[i].status));
+    free(ui);
+
+    if (cases[i].runs) {
+      assert(clay_json_type(clay_json_object_get(approval.result, "exit_code")) == CLAY_JSON_NUMBER);
+      assert(clay_json_number_value(clay_json_object_get(approval.result, "exit_code")) == cases[i].exit_code);
+      assert(strcmp(clay_json_string_value(clay_json_object_get(approval.result, "output")), approval_output) == 0);
+      char *scratch = clay_chat_scratch_dir(commands->chat);
+      assert(scratch && rmdir(scratch) == 0);
+      free(scratch);
+    } else {
+      assert(!clay_json_object_get(approval.result, "output"));
+      assert(strcmp(clay_json_string_value(clay_json_object_get(approval.result, "error")), cases[i].status) == 0);
+    }
+    clay_json_free(approval.result);
+    approval.result = NULL;
+    remove_chat_files(commands, home);
+    clay_chat_destroy(commands->chat);
+    commands->chat = NULL;
+  }
+  commands->auto_approve[CLAY_PERMISSION_EXEC_ALL] = old_exec;
+  commands->sandbox_auto_approve = old_auto;
+  commands->sandbox_mode = old_mode;
+}
+
 static size_t request_rounds(const char *text) {
   size_t count = 0;
   for (const char *cursor = text; cursor && *cursor;) {
@@ -1023,6 +1166,7 @@ int main(void) {
   test_status_receipt(commands);
   test_hidden_reasoning(output);
   partial_saved = NULL;
+  test_tool_approval(commands, output, home);
   fflush(stdout);
   assert(dup2(original_stdout, STDOUT_FILENO) >= 0);
   close(original_stdout);

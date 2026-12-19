@@ -1,11 +1,16 @@
+#define _GNU_SOURCE
+
 #include "clay/sandbox.h"
 #include "clay/str.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int run(ClaySandboxMode mode, const char *workspace, const char *scratch, const char *command, ClayStr *output,
@@ -49,11 +54,37 @@ static void test_binary_capture(ClaySandboxMode mode, const char *workspace, con
     clay_str_free(&output);
     clay_str_free(&streamed);
 }
-int main(void) {
-    if (!clay_sandbox_supported()) {
-        printf("sandbox not supported on this platform, skipping\n");
-        return 0;
+
+/* Probe the host separately so a product launch error cannot trigger a skip. */
+static int namespace_probe(void) {
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        int rc = unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID |
+                         CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWNET);
+        _exit(rc == 0 ? 0 : errno);
     }
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status));
+    return WEXITSTATUS(status);
+}
+
+static void assert_no_children(void) {
+    assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+}
+
+int main(void) {
+    const char *strict = getenv("CLAY_TEST_REQUIRE_SANDBOX");
+    int probe_error = namespace_probe();
+    int restricted = probe_error == EPERM || probe_error == EACCES || probe_error == ENOSPC;
+    if (probe_error && (!restricted || (strict && strcmp(strict, "1") == 0))) {
+        fprintf(stderr, "FAIL: sandbox namespace probe: %s\n", strerror(probe_error));
+        return 1;
+    }
+
+    char home[] = "/tmp/clay_test_sandbox_home_XXXXXX";
+    assert(mkdtemp(home) && setenv("HOME", home, 1) == 0);
 
     char workspace_template[] = "/tmp/clay_test_workspace_XXXXXX";
     char scratch_template[] = "/tmp/clay_test_scratch_XXXXXX";
@@ -109,29 +140,40 @@ int main(void) {
     assert(output.len == 0);
     assert(lseek(input, 0, SEEK_SET) == 0);
     config.mode = CLAY_SANDBOX_MODE_SANDBOX;
-    assert(clay_sandbox_exec_input(&config, "cat; echo sandbox-ran", &output, 65536, NULL, &exec, input) == 0);
-    if (exec.exit_code == 126) {
-        assert(!output.data || strstr(output.data, "sandbox-ran") == NULL);
-    } else {
-        assert(exec.exit_code == 0);
-        assert(strstr(output.data, "input-ok\n") && strstr(output.data, "sandbox-ran"));
-    }
-    config.workspace_dir = "/this-workspace-does-not-exist-clay-test";
+    ClayStr missing, staging;
+    clay_str_init(&missing);
+    clay_str_init(&staging);
+    clay_str_printf(&missing, "%s/missing", workspace);
+    clay_str_printf(&staging, "%s/.clay/sandbox", home);
+    config.workspace_dir = missing.data;
     clay_str_clear(&output);
     assert(clay_sandbox_exec_input(&config, "echo must-not-run", &output, 65536, NULL, &exec, input) == 0);
-    assert(exec.exit_code == 126);
-    assert(!output.data || strstr(output.data, "must-not-run") == NULL);
-    close(input);
-    clay_str_clear(&output);
-
-    int rc = run(CLAY_SANDBOX_MODE_SANDBOX, workspace, scratch, "echo hi > /workspace/marker && cat /workspace/marker",
-                 &output, &exit_code);
-    if (rc != 0 || exit_code == 126) {
-        printf("sandbox unavailable on this host, skipping\n");
-        clay_str_free(&output);
-        return 0;
+    assert(exec.exit_code == 126 && strstr(output.data, "must-not-run") == NULL);
+    assert_no_children();
+    if (restricted) {
+        assert(strstr(output.data, "clay: sandbox unshare failed"));
+    } else {
+        assert(strstr(output.data, "clay: sandbox workspace/scratch mount failed"));
+        /* Failure occurred after the staging directory was created. */
+        assert(rmdir(staging.data) == 0);
     }
-    assert(rc == 0);
+    clay_str_free(&missing);
+    config.workspace_dir = workspace;
+    puts("PASS: sandbox startup failure reports an error and reaps the child");
+
+    if (restricted) {
+        printf("SKIP: sandbox startup and command tests: namespace probe: %s\n", strerror(probe_error));
+        goto cleanup;
+    }
+
+    clay_str_clear(&output);
+    assert(clay_sandbox_exec_input(&config, "cat; echo sandbox-ran", &output, 65536, NULL, &exec, input) == 0);
+    assert(exec.exit_code == 0);
+    assert(strstr(output.data, "input-ok\n") && strstr(output.data, "sandbox-ran"));
+    assert_no_children();
+
+    assert(run(CLAY_SANDBOX_MODE_SANDBOX, workspace, scratch,
+               "echo hi > /workspace/marker && cat /workspace/marker", &output, &exit_code) == 0);
     assert(exit_code == 0);
     assert(strstr(output.data, "hi") != NULL);
     test_binary_capture(CLAY_SANDBOX_MODE_SANDBOX, workspace, scratch);
@@ -142,6 +184,7 @@ int main(void) {
     FILE *marker = fopen(marker_path.data, "r");
     assert(marker != NULL);
     fclose(marker);
+    assert(unlink(marker_path.data) == 0);
     clay_str_free(&marker_path);
 
     const char *scratch_name = strrchr(scratch, '/');
@@ -169,6 +212,23 @@ int main(void) {
     assert(exit_code == 0);
     assert(strstr(output.data, "unleashed-ok") != NULL);
 
+    assert_no_children();
+    assert(rmdir(staging.data) == 0);
+    ClayStr scratch_note, clay_dir;
+    clay_str_init(&scratch_note);
+    clay_str_init(&clay_dir);
+    clay_str_printf(&scratch_note, "%s/note", scratch);
+    clay_str_printf(&clay_dir, "%s/.clay", home);
+    assert(unlink(scratch_note.data) == 0);
+    assert(rmdir(clay_dir.data) == 0);
+    clay_str_free(&scratch_note);
+    clay_str_free(&clay_dir);
+    puts("PASS: sandbox startup, command output and staging cleanup");
+
+cleanup:
+    close(input);
+    assert(rmdir(workspace) == 0 && rmdir(scratch) == 0 && rmdir(home) == 0);
+    clay_str_free(&staging);
     clay_str_free(&output);
     printf("sandbox tests passed\n");
     return 0;

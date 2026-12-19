@@ -23,6 +23,23 @@ jobs:
         run: make test
       - name: Run Linux file-tool race matrix
         run: make test-fs-matrix
+
+  sandbox:
+    # Ubuntu 22.04 predates Ubuntu's default AppArmor restriction on
+    # unprivileged user namespaces. Do not change the runner's policy.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install build and sandbox dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential libcurl4-openssl-dev uidmap
+      - name: Require Linux sandbox startup and cleanup
+        env:
+          CLAY_TEST_REQUIRE_SANDBOX: "1"
+        run: make test-sandbox
+
   tsan:
     runs-on: ubuntu-latest
     timeout-minutes: 30

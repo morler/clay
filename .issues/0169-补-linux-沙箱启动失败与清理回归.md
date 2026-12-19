@@ -1,7 +1,7 @@
 ---
 id: 169
 title: 补 Linux 沙箱启动失败与清理回归
-status: open
+status: in-progress
 priority: high
 labels:
     - type:task
@@ -12,7 +12,7 @@ relations:
         - 15
         - 29
 created: "2026-12-18"
-updated: "2026-12-18"
+updated: "2026-12-19"
 ---
 
 ## 背景
@@ -26,5 +26,12 @@ updated: "2026-12-18"
 
 ## 验收
 
-- [ ] 成功用例断言退出状态和输出；失败用例断言错误可见、命令未执行、测试子进程已回收。
+- [x] 成功用例断言退出状态和输出；失败用例断言错误可见、命令未执行、测试子进程已回收。
 - [ ] make test-sandbox、make test、make test-fs-matrix 通过；记录新增命中的关键路径和各 CI runner 的跳过情况。
+
+## 验证记录（2026-12-19）
+
+- Fedora 本机严格运行 `CLAY_TEST_REQUIRE_SANDBOX=1 make test-sandbox` 通过，无跳过。无效工作区触发挂载失败，确认错误可见、命令未执行、无剩余子进程、staging 目录已空；正常路径仍验证退出码及输出。
+- 在 scratch 目录链接测试变体，让 `unshare` 返回 `EPERM`。普通模式明确报告跳过，严格模式失败，均符合预期。
+- `make test` 和 `make test-fs-matrix` 均通过。
+- CI 在 `ubuntu-22.04` 加入严格沙箱测试，不修改 runner 的安全策略；尚未观察到该 job 或现有 `ubuntu-latest` job 的运行结果。`actionlint` 和 `zizmor --offline` 通过。

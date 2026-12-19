@@ -1,7 +1,7 @@
 ---
 id: 166
 title: 收紧 GitHub Actions 发布权限并固定依赖
-status: open
+status: closed
 priority: high
 labels:
     - type:task
@@ -13,7 +13,8 @@ relations:
     related-to:
         - 9
 created: "2026-12-18"
-updated: "2026-12-18"
+updated: "2026-12-19"
+closed: "2026-12-19"
 ---
 
 ## 背景
@@ -27,6 +28,12 @@ updated: "2026-12-18"
 
 ## 验收
 
-- [ ] 权限按 job 检查：Linux/Windows 构建只读，只有 release job 能创建 release。
-- [ ] 9 个引用均固定为完整 SHA；5 个 checkout 均无须持久化凭据，或对必要例外记录理由。
-- [ ] actionlint 通过，zizmor --offline 不再报告上述三类问题或仅剩有证据的例外。核对产物路径和发布命令，验收不实际打 tag 或发布。
+- [x] 权限按 job 检查：Linux/Windows 构建只读，只有 release job 能创建 release。
+- [x] 9 个引用均固定为完整 SHA；5 个 checkout 均无须持久化凭据，或对必要例外记录理由。
+- [x] actionlint 通过，zizmor --offline 不再报告上述三类问题或仅剩有证据的例外。核对产物路径和发布命令，验收不实际打 tag 或发布。
+
+## 验证记录（2026-12-19）
+
+- 使用上游仓库的 `git ls-remote` 核对移动大版本标签与对应具体版本的提交一致。
+- `actionlint`、`zizmor --offline .github/workflows`、`git diff --check` 均通过；严格扫描和基线对照确认权限过宽、依赖未固定、凭据持久化三类告警全部消失，其余告警未增加。
+- 独立只读评审无阻断项。未实际运行 GitHub Actions、打标签或发布。

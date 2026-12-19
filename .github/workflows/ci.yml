@@ -34,3 +34,25 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y build-essential clang libcurl4-openssl-dev
       - name: Build and run ThreadSanitizer tests
         run: make test-tsan
+
+  installers:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Fetch independent upstream test fixtures
+        shell: bash
+        run: |
+          mkdir -p fixtures
+          source=https://raw.githubusercontent.com/cli/cli/2f28d66fec4786d7e0fe6e549407932b73435b81/pkg/cmd/attestation/test/data
+          for artifact in github_provenance_demo-0.0.12-py3-none-any.whl github_provenance_demo-0.0.12-py3-none-any-bundle.jsonl; do
+            curl -fsSL -o "fixtures/$artifact" "$source/$artifact"
+          done
+          gh attestation trusted-root > fixtures/trusted_root.jsonl
+      - name: Verify and install using offline fixtures
+        run: python tests/test_installers.py fixtures

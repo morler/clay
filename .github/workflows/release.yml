@@ -59,6 +59,10 @@ jobs:
     permissions:
       # Required by gh release create.
       contents: write
+      # Required to sign and publish build provenance.
+      id-token: write
+      # Required by actions/attest to register the bundles.
+      attestations: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -69,10 +73,27 @@ jobs:
           path: release
           merge-multiple: true
       - run: chmod +x release/clay-linux-x86_64
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: linux-provenance
+        with:
+          subject-path: release/clay-linux-x86_64
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: windows-provenance
+        with:
+          subject-path: release/clay-win-x86_64.exe
+      - name: Stage provenance bundles
+        run: |
+          cp -- "$LINUX_BUNDLE" release/clay-linux-x86_64.sigstore.json
+          cp -- "$WINDOWS_BUNDLE" release/clay-win-x86_64.exe.sigstore.json
+        env:
+          LINUX_BUNDLE: ${{ steps.linux-provenance.outputs.bundle-path }}
+          WINDOWS_BUNDLE: ${{ steps.windows-provenance.outputs.bundle-path }}
       - run: >-
           gh release create "$GITHUB_REF_NAME"
           release/clay-linux-x86_64
           release/clay-win-x86_64.exe
+          release/clay-linux-x86_64.sigstore.json
+          release/clay-win-x86_64.exe.sigstore.json
           --title "$GITHUB_REF_NAME"
           --generate-notes
         env:

@@ -21,11 +21,7 @@ if ($AllUsers -and -not $isAdministrator) {
     Write-Host "Requesting administrator permission..."
     $scriptPath = $PSCommandPath
     if (-not $scriptPath) {
-        $scriptPath = Join-Path ([IO.Path]::GetTempPath()) "clay-install.ps1"
-        Invoke-WebRequest `
-            -Uri "https://raw.githubusercontent.com/$repository/main/install.ps1" `
-            -Headers $headers `
-            -OutFile $scriptPath
+        throw "For all-user installation, save install.ps1 to a file and run it with -AllUsers."
     }
     $arguments = @(
         "-NoProfile"
@@ -39,15 +35,19 @@ if ($AllUsers -and -not $isAdministrator) {
     exit $process.ExitCode
 }
 
+$gh = (Get-Command gh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (-not $gh) {
+    throw "GitHub CLI (gh) is required to verify Clay release provenance."
+}
+
 $release = Invoke-RestMethod `
     -Uri "https://api.github.com/repos/$repository/releases/latest" `
     -Headers $headers
 $version = $release.tag_name
-$asset = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
-
-if (-not $asset) {
-    throw "The latest Clay release does not contain $assetName."
+if ($version -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?\z') {
+    throw "Could not determine the latest Clay release."
 }
+$downloadUrl = "https://github.com/$repository/releases/download/$version/$assetName"
 
 if ($AllUsers) {
     $installDirectory = Join-Path $env:ProgramFiles "Clay"
@@ -58,11 +58,36 @@ if ($AllUsers) {
 }
 
 $installPath = Join-Path $installDirectory "clay.exe"
-$temporaryPath = Join-Path ([IO.Path]::GetTempPath()) ("clay-{0}.exe" -f ([guid]::NewGuid()))
+$temporaryDirectory = Join-Path ([IO.Path]::GetTempPath()) ("clay-{0}" -f ([guid]::NewGuid()))
+New-Item -ItemType Directory -Path $temporaryDirectory | Out-Null
+$temporaryPath = Join-Path $temporaryDirectory $assetName
+$bundle = "$temporaryPath.sigstore.json"
 
 try {
     Write-Host "Downloading latest release ($version)..."
-    Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $temporaryPath
+    Invoke-WebRequest -UseBasicParsing -Uri $downloadUrl -Headers $headers -OutFile $temporaryPath
+    Invoke-WebRequest -UseBasicParsing -Uri "$downloadUrl.sigstore.json" -Headers $headers -OutFile $bundle
+
+    $verifyArgs = @(
+        'attestation', 'verify', $temporaryPath, '--bundle', $bundle,
+        '--hostname', 'github.com', '--repo', $repository, '--source-ref', "refs/tags/$version",
+        '--cert-identity', "https://github.com/$repository/.github/workflows/release.yml@refs/tags/$version",
+        '--deny-self-hosted-runners', '--format', 'json'
+    )
+    $result = & $gh @verifyArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not verify Clay release provenance; nothing was installed."
+    }
+
+    # A single subject binds the name to the digest verified by gh.
+    $verifiedProofs = ConvertFrom-Json -InputObject ($result -join "`n")
+    $matchingProof = $verifiedProofs | Where-Object {
+        $subjects = $_.verificationResult.statement.subject
+        $subjects.Count -eq 1 -and $subjects[0].name -ceq $assetName
+    }
+    if (-not $matchingProof) {
+        throw "The Clay release proof does not match $assetName; nothing was installed."
+    }
 
     New-Item -ItemType Directory -Force -Path $installDirectory | Out-Null
     Move-Item -Force -Path $temporaryPath -Destination $installPath
@@ -80,7 +105,5 @@ try {
     Write-Host "Installed under $installPath"
     Write-Host "PATH updated for this session."
 } finally {
-    if (Test-Path $temporaryPath) {
-        Remove-Item -Force $temporaryPath
-    }
+    Remove-Item -LiteralPath $temporaryDirectory -Recurse -Force
 }

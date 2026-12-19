@@ -94,7 +94,22 @@ irm https://raw.githubusercontent.com/sammwyy/clay/main/install.ps1 | iex
 
 Per-user installs go under `%USERPROFILE%\.clay\bin`; all-user installs go
 under `Program Files\Clay`. The selected user or machine `PATH` is updated
-automatically.
+automatically. To elevate from a non-administrator session, save
+`install.ps1` locally and run it with `-AllUsers` instead of piping it to
+`iex`. Run the saved script only from a directory that untrusted users
+cannot modify.
+
+Both installers require a current [GitHub CLI](https://cli.github.com/)
+(`gh`); Linux also requires `curl`. Put a trusted copy of `gh` on your
+`PATH` before installing, including in an elevated Windows session. No
+GitHub login is required. The installers download the binary and its
+`.sigstore.json` build proof. GitHub CLI verifies the proof against its
+Sigstore trust roots and checks the `sammwyy/clay` release workflow and
+selected tag; the installer also checks the signed asset name. Verification
+uses the repository name recorded at signing time and does not detect a
+later repository rename or name reuse. A missing or invalid proof (including old unsigned releases) stops the install
+without changing the existing binary or `PATH`. To use an unsigned version,
+build from the corresponding source instead.
 
 To work in a real project instead:
 

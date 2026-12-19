@@ -242,10 +242,11 @@ $(BIN_DIR)/test_provider_errors: $(LIB_OBJ) $(BUILD_DIR)/tests/test_provider_err
 $(BIN_DIR)/test_http: $(BUILD_DIR)/tests/test_http.o $(BUILD_DIR)/mm/str.o | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
-test-pty: $(BIN_DIR)/test_prompt_pty_driver $(BIN_DIR)/test_subagent_pty_driver $(BIN_DIR)/test_plan_pty_driver
+test-pty: $(TARGET) $(BIN_DIR)/test_prompt_pty_driver $(BIN_DIR)/test_subagent_pty_driver $(BIN_DIR)/test_plan_pty_driver
 	python3 tests/test_prompt_pty.py $(BIN_DIR)/test_prompt_pty_driver
 	python3 tests/test_subagent_pty.py $(BIN_DIR)/test_subagent_pty_driver
 	python3 tests/test_plan_pty.py $(BIN_DIR)/test_plan_pty_driver
+	python3 tests/test_cli_process.py $(TARGET)
 
 $(BIN_DIR)/test_plan_pty_driver: $(LIB_OBJ) $(BUILD_DIR)/tests/test_plan_pty_driver.o | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LDFLAGS)

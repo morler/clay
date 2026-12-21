@@ -1,7 +1,7 @@
 ---
 id: 76
 title: 优化 token 消耗与 prompt cache 命中（对标 killi）
-status: in-progress
+status: closed
 priority: high
 labels:
     - type:feature
@@ -29,7 +29,9 @@ relations:
         - 148
         - 149
 created: "2026-11-17"
-updated: "2026-11-20"
+updated: "2026-12-21"
+closed: "2026-12-21"
+change: lunsvxymplvwllnzvqmouyyuvswuzsml
 ---
 
 目标：以 killi（/var/home/msc802/code/harness/killi）的 prompt-cache 设计为参照，降低 clay 的输入 token 并让缓存命中可测、可回归。killi 侧证据：system prompt + 全部工具 11,714 字符 ≈2,900 tokens（docs/decisions.md:481，tests.rs:5-16 强制预算）；历史只追加、工具列表会话内冻结（decisions 9/26，tools/mod.rs:1-2）；压缩阈值按窗口 60%、85% 上限、输出预留 ≤limit/4、20% 增长门槛、保留用户请求（compact.rs:4-67）；usage 逐请求记录并带 model/context_window（agent/request.rs:182-214），scripts/sessions.py 统计缓存率与 cache-miss streak。
@@ -105,3 +107,14 @@ E 子代理：#91 子代理记账与去重。
 3. 命中率的上限受提供方缓存粒度限制：缓存按 128/256 token 块计，非缓存尾巴每次约 120–180 tokens，这部分无法靠 clay 消掉。
 
 测量过程中发现并修复了一个记账缺陷（#147）：该代理在一次 SSE 响应里发两个 usage 块，clay 每块都记账一次，旧账本上每次请求记两遍——上面 25508a5 的原始账本是 8 条记录、64,6xx 输入；表格里的数字是把相邻重复记录去掉后的同一请求。修复在 `src/providers/openai.c`：usage 现在在响应结束时投递一次，取最后一个块。
+
+## 2026-12-21 收尾
+
+全部 15 个子项（#77-#91）已关闭。离线验收在本机复检通过：
+
+- `make test-token-budget`：prompt + tools 19182 B（预算 19200），subagent 固定成本 17716 B（预算 18500），最大化 store 的系统提示 58540 B（预算 61440）。
+- `make test-openai-codex`：openai-codex、prefix、refresh 三组测试通过；Codex 冻结前缀仍为 instructions，环境/notes 块保持在 input 中。
+- `scripts/round_report.py --self-test` 通过；当前本机 chats 的 calls/message 1.35、shell_exec 71.1%、multi-target 3.1%（基线见 #148 收尾记录）。
+- pre-commit 与 pre-push 全量检查通过，包含 fs-matrix 与 thread-sanitizer。
+
+真实命中数字未测：本次会话没有可用的 provider 凭据做手动对照。按验收约定不做 CI 断言，该项留给有真实 provider 的手动会话补充。

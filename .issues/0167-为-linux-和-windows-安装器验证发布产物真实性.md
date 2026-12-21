@@ -7,11 +7,13 @@ labels:
     - type:task
     - security
     - area:release
+    - on-hold
 relations:
     depends-on:
         - 166
 created: "2026-12-18"
-updated: "2026-12-19"
+updated: "2026-12-21"
+change: zlnrvomymyrupqqykkplzrzoztkkrnwt
 ---
 
 ## 背景

@@ -1,7 +1,7 @@
 ---
 id: 152
 title: shell_exec 支持 cwd 与结构化批量命令
-status: open
+status: in-progress
 priority: medium
 labels:
     - type:task
@@ -17,7 +17,8 @@ relations:
         - 168
         - 170
 created: "2026-11-20"
-updated: "2026-12-18"
+updated: "2026-12-21"
+change: zlnrvomymyrupqqykkplzrzoztkkrnwt
 ---
 
 ## 现状

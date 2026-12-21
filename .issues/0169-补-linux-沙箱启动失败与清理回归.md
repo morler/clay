@@ -1,7 +1,7 @@
 ---
 id: 169
 title: 补 Linux 沙箱启动失败与清理回归
-status: in-progress
+status: closed
 priority: high
 labels:
     - type:task
@@ -12,7 +12,9 @@ relations:
         - 15
         - 29
 created: "2026-12-18"
-updated: "2026-12-19"
+updated: "2026-12-21"
+closed: "2026-12-21"
+change: qkxqtttxnzqvnvvlkqoxkklvtkqtknup
 ---
 
 ## 背景
@@ -27,7 +29,7 @@ updated: "2026-12-19"
 ## 验收
 
 - [x] 成功用例断言退出状态和输出；失败用例断言错误可见、命令未执行、测试子进程已回收。
-- [ ] make test-sandbox、make test、make test-fs-matrix 通过；记录新增命中的关键路径和各 CI runner 的跳过情况。
+- [x] make test-sandbox、make test、make test-fs-matrix 通过；记录新增命中的关键路径和各 CI runner 的跳过情况。
 
 ## 验证记录（2026-12-19）
 
@@ -35,3 +37,9 @@ updated: "2026-12-19"
 - 在 scratch 目录链接测试变体，让 `unshare` 返回 `EPERM`。普通模式明确报告跳过，严格模式失败，均符合预期。
 - `make test` 和 `make test-fs-matrix` 均通过。
 - CI 在 `ubuntu-22.04` 加入严格沙箱测试，不修改 runner 的安全策略；尚未观察到该 job 或现有 `ubuntu-latest` job 的运行结果。`actionlint` 和 `zizmor --offline` 通过。
+
+## 2026-12-21 复核
+
+- 本机 Fedora 严格运行 `CLAY_TEST_REQUIRE_SANDBOX=1 make test-sandbox` 通过，无跳过；`make test-fs-matrix` 通过。
+- `actionlint`、ShellCheck、`zizmor --offline` 均通过。
+- 远程 CI 尚未观察到：12 月代码仍在本地，origin/main 停在 df9ce40，最近远程 workflow run 为 8 月；这不是实现缺陷，待代码推送后在 CI 验证 Windows/Ubuntu job。

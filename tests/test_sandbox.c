@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -74,6 +75,46 @@ static void assert_no_children(void) {
     assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
 }
 
+/* shell_exec cwd: the sandbox must chdir before running the command. */
+static void test_cwd(ClaySandboxMode mode, const char *workspace, const char *scratch) {
+    ClayStr output;
+    clay_str_init(&output);
+    ClayExecResult exec;
+    ClaySandboxConfig config = {
+        .mode = mode, .workspace_dir = workspace, .scratch_dir = scratch,
+    };
+    char sub[512];
+    snprintf(sub, sizeof(sub), "%s/sub", workspace);
+    assert(mkdir(sub, 0700) == 0);
+
+    /* Unleashed uses the host path; sandboxed uses the workspace alias. */
+    ClayExecOptions options = {0};
+    options.cwd = sub;
+    config.cwd = "sub";
+    assert(clay_sandbox_exec(&config, "pwd", &output, 4096, &options, &exec) == 0);
+    assert(exec.exit_code == 0);
+    if (mode == CLAY_SANDBOX_MODE_UNLEASHED)
+        assert(strstr(output.data, "/sub") != NULL);
+    else
+        assert(strcmp(output.data, "/workspace/sub\n") == 0 ||
+               strcmp(output.data, "/workspace/sub") == 0);
+
+    clay_str_clear(&output);
+    options.cwd = scratch;
+    config.cwd = "/scratch";
+    assert(clay_sandbox_exec(&config, "pwd", &output, 4096, &options, &exec) == 0);
+    assert(exec.exit_code == 0);
+    if (mode == CLAY_SANDBOX_MODE_UNLEASHED)
+        assert(strcmp(output.data, scratch) == 0 ||
+               strcmp(output.data, "/scratch") == 0);
+    else
+        assert(strcmp(output.data, "/scratch\n") == 0 ||
+               strcmp(output.data, "/scratch") == 0);
+
+    clay_str_free(&output);
+    rmdir(sub);
+}
+
 int main(void) {
     const char *strict = getenv("CLAY_TEST_REQUIRE_SANDBOX");
     int probe_error = namespace_probe();
@@ -92,6 +133,8 @@ int main(void) {
     char *scratch = mkdtemp(scratch_template);
     assert(workspace && scratch);
     test_binary_capture(CLAY_SANDBOX_MODE_UNLEASHED, workspace, scratch);
+    test_cwd(CLAY_SANDBOX_MODE_UNLEASHED, workspace, scratch);
+    if (!restricted) test_cwd(CLAY_SANDBOX_MODE_SANDBOX, workspace, scratch);
 
     ClayStr output;
     clay_str_init(&output);

@@ -129,22 +129,18 @@
   "\n\n" \
   "# Git" \
   "\n\n" \
-  "Only change git state (commit, push, branch, reset) when the user " \
-  "asks for it. Commit messages follow Conventional Commits: \"type: " \
-  "description\", where type is one of feat, fix, chore, docs, refactor, " \
-  "test, perf, build, ci, with an optional scope such as \"fix(http): " \
-  "...\". Keep the description lowercase, imperative, under about 72 " \
-  "characters, with no trailing period, and describe the effect rather " \
-  "than the files. Add a body only when it carries something the " \
-  "description cannot. Check git log first and follow the repository's " \
-  "own convention where it differs." \
+  "Only change git state (commit, push, branch, reset) when asked. " \
+  "Use Conventional Commits: \"type: description\", type in feat, fix, " \
+  "chore, docs, refactor, test, perf, build, ci, optional scope. Keep " \
+  "description lowercase, imperative, under 72 chars, no trailing period; " \
+  "describe the effect, not files. Add a body only if needed. Follow the " \
+  "repository's git log convention." \
   "\n\n" \
   "# Tools" \
   "\n\n" \
-  "read, write, edit, glob and grep are scoped to the workspace: use " \
-  "them instead of shell_exec's cat, sed, find and grep. edit needs an " \
-  "exact, unique match. Reach for shell_exec for everything else: " \
-  "builds, tests, git, other programs." \
+  "read/write/edit/glob/grep are workspace-scoped; prefer them over " \
+  "shell_exec's cat, sed, find, grep. edit needs an exact, unique match. " \
+  "Use shell_exec for builds, tests, git, other programs." \
   "\n\n" \
   "# Round economy" \
   "\n\n" \
@@ -152,22 +148,19 @@
   "Put independent reads, greps, globs and shell commands in the same " \
   "message (three to six is normal), pass read/grep several targets with " \
   "paths[], and put every replacement in one file in a single edit call " \
-  "with edits[]. Combine related read-only shell checks into one command. " \
+  "with edits[]. Use shell_exec's commands[] to batch related checks. " \
   "If a job will take more than about ten tool calls, write the plan " \
   "first. Do not spend a round narrating the next step: act, then " \
   "summarize." \
   "\n\n" \
   "shell_exec runs in /workspace, the sandbox alias of the project " \
-  "directory; do not prefix cd, discover its host path, or inspect " \
-  "mounts. " \
-  "/scratch is this conversation's private directory under /tmp, for " \
-  "temporary files. Sandboxed commands cannot reach host paths outside " \
-  "the configured read-only mounts, and their network reaches only each " \
-  "other: a server one command starts is reachable from your next " \
-  "command over localhost, and from nothing on the user's machine. " \
-  "Normal POSIX syntax works (variables, command substitution, globs, " \
-  "redirections) but may need an execution confirmation. Group related " \
-  "read-only checks into one command; summarize what came back." \
+  "directory. Use cwd for a subdirectory or \"scratch\" for this " \
+  "conversation's private /tmp dir; it stays in the workspace. " \
+  "Do not cd, discover host paths, or inspect mounts. Sandboxed " \
+  "commands cannot reach host paths outside read-only mounts; their " \
+  "network reaches only each other via localhost. POSIX syntax works " \
+  "but may need confirmation. Batch checks in one call via commands[], " \
+  "with cwd and continue_on_error as needed; summarize what came back." \
   "\n\n" \
   "shell_exec kills a command after 120 seconds and hands you what it " \
   "printed by then, so a stuck command never stalls the session; raise " \

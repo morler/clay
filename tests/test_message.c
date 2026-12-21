@@ -42,7 +42,16 @@ static struct {
   ClayJson *result;
 } approval;
 
+/* Direct shell_exec tests bypass the sandbox and inspect the exec options. */
+static struct {
+  int active, runs;
+  int exit_codes[8];
+  char cwd[512];
+  char sandbox_cwd[512];
+} exec_fixture;
+
 static int test_checkpoint_save(const char *dir, const char *workspace, const char *label) {
+  if (exec_fixture.active) return 0;
   if (approval.active) {
     assert(strcmp(label, approval_command) == 0);
     return 0;
@@ -53,6 +62,19 @@ static int test_checkpoint_save(const char *dir, const char *workspace, const ch
 static int test_sandbox_exec(const ClaySandboxConfig *config, const char *command,
                       ClayStr *output, size_t limit, const ClayExecOptions *options,
                       ClayExecResult *result) {
+  if (exec_fixture.active) {
+    snprintf(exec_fixture.cwd, sizeof(exec_fixture.cwd), "%s",
+             options && options->cwd ? options->cwd : "");
+    snprintf(exec_fixture.sandbox_cwd, sizeof(exec_fixture.sandbox_cwd), "%s",
+             config && config->cwd ? config->cwd : "");
+    int code = exec_fixture.exit_codes[exec_fixture.runs < 8 ? exec_fixture.runs : 7];
+    result->exit_code = code;
+    char line[128];
+    snprintf(line, sizeof(line), "out:%zu:%d\n", (size_t)exec_fixture.runs, code);
+    clay_str_push(output, line);
+    exec_fixture.runs++;
+    return 0;
+  }
   if (!approval.active)
     return clay_sandbox_exec(config, command, output, limit, options, result);
   assert(strcmp(command, approval_command) == 0);
@@ -725,6 +747,114 @@ static void test_tool_approval(ClayCommands *commands, FILE *capture, const char
   commands->sandbox_mode = old_mode;
 }
 
+/* shell_exec's new cwd and commands[] path. The sandbox seam is mocked so
+   the test sees the resolved cwd and each invocation's exit status. */
+static void test_shell_exec_batch_and_cwd(ClayCommands *commands, const char *home) {
+  const int old_exec = commands->auto_approve[CLAY_PERMISSION_EXEC_ALL];
+  const int old_safe = commands->auto_approve[CLAY_PERMISSION_EXEC_SAFE];
+  const ClaySandboxMode old_mode = commands->sandbox_mode;
+  commands->auto_approve[CLAY_PERMISSION_EXEC_ALL] = 1;
+  commands->auto_approve[CLAY_PERMISSION_EXEC_SAFE] = 1;
+  commands->sandbox_mode = CLAY_SANDBOX_MODE_UNLEASHED;
+  commands->chat = clay_chat_create("test");
+  assert(commands->chat);
+
+  /* Batch: first command fails, continue_on_error keeps the second running. */
+  ClayJson *args = clay_json_object();
+  ClayJson *list = clay_json_array();
+  clay_json_array_push(list, clay_json_string("false"));
+  clay_json_array_push(list, clay_json_string("true"));
+  clay_json_object_set(args, "commands", list);
+  clay_json_object_set(args, "continue_on_error", clay_json_bool(1));
+  memset(&exec_fixture, 0, sizeof(exec_fixture));
+  exec_fixture.active = 1;
+  exec_fixture.exit_codes[0] = 1;
+  exec_fixture.exit_codes[1] = 0;
+  ClayJson *result = shell_exec_tool(args, commands);
+  exec_fixture.active = 0;
+  assert(clay_json_bool_value(clay_json_object_get(result, "ok")) == 0);
+  assert(clay_json_number_value(clay_json_object_get(result, "commands_run")) == 2);
+  ClayJson *results = clay_json_object_get(result, "results");
+  assert(results && clay_json_array_count(results) == 2);
+  assert(strstr(clay_json_string_value(clay_json_object_get(result, "output")), "[1] false"));
+  assert(strstr(clay_json_string_value(clay_json_object_get(result, "output")), "[2] true"));
+  clay_json_free(result);
+  clay_json_free(args);
+
+  /* Stop at the first failure by default. */
+  args = clay_json_object();
+  list = clay_json_array();
+  clay_json_array_push(list, clay_json_string("false"));
+  clay_json_array_push(list, clay_json_string("true"));
+  clay_json_object_set(args, "commands", list);
+  memset(&exec_fixture, 0, sizeof(exec_fixture));
+  exec_fixture.active = 1;
+  exec_fixture.exit_codes[0] = 1;
+  result = shell_exec_tool(args, commands);
+  exec_fixture.active = 0;
+  assert(exec_fixture.runs == 1);
+  assert(clay_json_number_value(clay_json_object_get(result, "commands_run")) == 1);
+  clay_json_free(result);
+  clay_json_free(args);
+
+  /* cwd resolves to a workspace-relative path and the reserved scratch name. */
+  args = clay_json_object();
+  clay_json_object_set(args, "command", clay_json_string("pwd"));
+  clay_json_object_set(args, "cwd", clay_json_string("src"));
+  memset(&exec_fixture, 0, sizeof(exec_fixture));
+  exec_fixture.active = 1;
+  result = shell_exec_tool(args, commands);
+  exec_fixture.active = 0;
+  {
+    char *cwd = clay_term_cwd();
+    char expected[512];
+    snprintf(expected, sizeof(expected), "%s/src", cwd);
+    assert(strcmp(exec_fixture.cwd, expected) == 0);
+    free(cwd);
+  }
+  assert(strcmp(exec_fixture.sandbox_cwd, "src") == 0);
+  clay_json_free(result);
+  clay_json_free(args);
+
+  args = clay_json_object();
+  clay_json_object_set(args, "command", clay_json_string("pwd"));
+  clay_json_object_set(args, "cwd", clay_json_string("scratch"));
+  memset(&exec_fixture, 0, sizeof(exec_fixture));
+  exec_fixture.active = 1;
+  result = shell_exec_tool(args, commands);
+  exec_fixture.active = 0;
+  assert(strcmp(exec_fixture.sandbox_cwd, "/scratch") == 0);
+  assert(clay_json_bool_value(clay_json_object_get(result, "ok")) == 1);
+  clay_json_free(result);
+  clay_json_free(args);
+
+  /* A host absolute path is rejected before execution. */
+  args = clay_json_object();
+  clay_json_object_set(args, "command", clay_json_string("pwd"));
+  clay_json_object_set(args, "cwd", clay_json_string("/etc"));
+  memset(&exec_fixture, 0, sizeof(exec_fixture));
+  exec_fixture.active = 1;
+  result = shell_exec_tool(args, commands);
+  exec_fixture.active = 0;
+  assert(exec_fixture.runs == 0);
+  assert(clay_json_bool_value(clay_json_object_get(result, "ok")) == 0);
+  assert(strstr(clay_json_string_value(clay_json_object_get(result, "error")), "workspace"));
+  clay_json_free(result);
+  clay_json_free(args);
+
+  char *scratch = clay_chat_scratch_dir(commands->chat);
+  if (scratch) {
+    rmdir(scratch);
+    free(scratch);
+  }
+  remove_chat_files(commands, home);
+  clay_chat_destroy(commands->chat);
+  commands->chat = NULL;
+  commands->auto_approve[CLAY_PERMISSION_EXEC_ALL] = old_exec;
+  commands->auto_approve[CLAY_PERMISSION_EXEC_SAFE] = old_safe;
+  commands->sandbox_mode = old_mode;
+}
+
 static size_t request_rounds(const char *text) {
   size_t count = 0;
   for (const char *cursor = text; cursor && *cursor;) {
@@ -1167,6 +1297,7 @@ int main(void) {
   test_hidden_reasoning(output);
   partial_saved = NULL;
   test_tool_approval(commands, output, home);
+  test_shell_exec_batch_and_cwd(commands, home);
   fflush(stdout);
   assert(dup2(original_stdout, STDOUT_FILENO) >= 0);
   close(original_stdout);

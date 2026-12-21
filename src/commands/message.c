@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #define CLAY_SHELL_OUTPUT_LIMIT (64 * 1024) /* shown inline to the model */
@@ -375,27 +376,92 @@ void clay_commands_clip_output(const char *text, size_t limit, int keep_tail,
   clay_str_push_n(out, text + (length - tail), tail);
 }
 
-static ClayJson *shell_exec_tool(const ClayJson *arguments, void *userdata) {
-  ClayCommands *commands = userdata;
-  /* A command can change anything; parallel subagents take turns. */
-  pthread_mutex_lock(&commands->tool_lock);
-  const char *command =
-      clay_json_string_value(clay_json_object_get(arguments, "command"));
-  const char *args =
-      clay_json_string_value(clay_json_object_get(arguments, "args"));
+static ClayJson *blank_command_result(void) {
   ClayJson *result = clay_json_object();
-  if (!*command || blank_command(command)) {
-    clay_json_object_set(result, "ok", clay_json_bool(0));
-    clay_json_object_set(result, "error",
-                         clay_json_string("command is required"));
-    pthread_mutex_unlock(&commands->tool_lock);
-    return result;
+  clay_json_object_set(result, "ok", clay_json_bool(0));
+  clay_json_object_set(result, "error",
+                       clay_json_string("command is required"));
+  return result;
+}
+
+/* Resolve a shell_exec cwd to two forms: an absolute host path for
+   unleashed/Windows execution, and the sandbox-internal path (relative to
+   /workspace, or "/scratch"). Returns 0 on success. Rejects absolute host
+   paths, '..' escapes, symlinks out of the workspace, and paths that are not
+   directories. The user-facing cwd is always relative to the workspace, with
+   the reserved name "scratch" for the session scratch directory. */
+static int resolve_shell_cwd(ClayCommands *commands, const char *cwd,
+                             char **host_out, char **sandbox_out,
+                             const char **error_out) {
+  *host_out = NULL;
+  *sandbox_out = NULL;
+  *error_out = NULL;
+  if (!cwd || !*cwd) return 0;
+  char *workspace = clay_term_cwd();
+  char *scratch = clay_chat_scratch_dir(commands->chat);
+  int rc = -1;
+
+  if (strcmp(cwd, "scratch") == 0 || strcmp(cwd, "/scratch") == 0) {
+    if (scratch) {
+      *host_out = strdup(scratch);
+      *sandbox_out = strdup("/scratch");
+      rc = 0;
+    } else {
+      *error_out = "scratch directory is unavailable";
+    }
+  } else if (cwd[0] == '/') {
+    *error_out = "cwd must be a path inside the workspace (or \"scratch\")";
+  } else {
+    ClayStr resolved;
+    if (clay_fs_resolve_workspace_path(workspace, cwd, &resolved) == 0) {
+      struct stat st;
+      if (stat(resolved.data, &st) == 0 && S_ISDIR(st.st_mode)) {
+        *host_out = strdup(resolved.data);
+        *sandbox_out = strdup(cwd);
+        rc = 0;
+      } else {
+        *error_out = "cwd is not an existing directory in the workspace";
+      }
+      clay_str_free(&resolved);
+    } else {
+      *error_out = "cwd must stay inside the workspace";
+    }
   }
-  ClayStr invocation;
-  clay_str_init(&invocation);
-  clay_str_push(&invocation, command);
-  if (*args)
-    clay_str_printf(&invocation, " %s", args);
+
+  free(workspace);
+  free(scratch);
+  if (rc != 0) {
+    free(*host_out);
+    free(*sandbox_out);
+    *host_out = NULL;
+    *sandbox_out = NULL;
+  }
+  return rc;
+}
+
+/* Authorize, checkpoint and run one invocation. `output` accumulates the
+   combined output; each call appends its own segment. Returns 0 when the
+   command ran and exited cleanly, and fills `denied`/`blocked` when the tool
+   must stop before running it. */
+typedef enum {
+  SHELL_STEP_RAN,        /* ran; see exit_code */
+  SHELL_STEP_DENIED,
+  SHELL_STEP_PLAN_BLOCKED,
+  SHELL_STEP_FAILED_START,
+} ShellStepStatus;
+
+typedef struct {
+  ShellStepStatus status;
+  int exit_code;
+  int timed_out;
+  ClayStr *segment;      /* appended here, caller owns */
+  ClayJson *denial;      /* owned denial/plan-blocked result, or NULL */
+} ShellStep;
+
+static ShellStep run_shell_step(ClayCommands *commands, const char *invocation,
+                                int timeout_seconds, const char *host_cwd,
+                                const char *sandbox_cwd, ClayStr *output) {
+  ShellStep step = {SHELL_STEP_RAN, -1, 0, output, NULL};
   int integrated_shell = commands->use_integrated_shell &&
                          commands->sandbox_mode == CLAY_SANDBOX_MODE_SANDBOX;
 #ifdef _WIN32
@@ -403,43 +469,32 @@ static ClayJson *shell_exec_tool(const ClayJson *arguments, void *userdata) {
 #endif
   if (integrated_shell) {
     ShellAuthorization authorization = {commands};
-    if (clay_shell_authorize(invocation.data, authorize_shell_command,
+    if (clay_shell_authorize(invocation, authorize_shell_command,
                              &authorization) != 0) {
-      clay_json_free(result);
-      clay_str_free(&invocation);
-      pthread_mutex_unlock(&commands->tool_lock);
-    return denied_result();
+      step.status = SHELL_STEP_DENIED;
+      step.denial = denied_result();
+      return step;
     }
   }
   if (!integrated_shell && commands->mode == CLAY_MODE_PLAN &&
-      clay_permissions_is_mutating_command(invocation.data)) {
-    clay_json_free(result);
-    ClayJson *blocked =
-        plan_blocked_result("this command would mutate the workspace");
-    clay_str_free(&invocation);
-    pthread_mutex_unlock(&commands->tool_lock);
-    return blocked;
+      clay_permissions_is_mutating_command(invocation)) {
+    step.status = SHELL_STEP_PLAN_BLOCKED;
+    step.denial = plan_blocked_result("this command would mutate the workspace");
+    return step;
   }
   if (!integrated_shell) {
     ClayPermissionCategory exec_category =
-        clay_permissions_is_safe_command(invocation.data)
+        clay_permissions_is_safe_command(invocation)
             ? CLAY_PERMISSION_EXEC_SAFE
             : CLAY_PERMISSION_EXEC_ALL;
-    if (!clay_permissions_check(commands, exec_category, "Run",
-                                invocation.data)) {
-      clay_json_free(result);
-      clay_str_free(&invocation);
-      pthread_mutex_unlock(&commands->tool_lock);
-    return denied_result();
+    if (!clay_permissions_check(commands, exec_category, "Run", invocation)) {
+      step.status = SHELL_STEP_DENIED;
+      step.denial = denied_result();
+      return step;
     }
   }
-  clay_commands_checkpoint(commands, invocation.data);
-  int timeout_seconds =
-      (int)clay_json_number_value(clay_json_object_get(arguments, "timeout_seconds"));
-  ClayStr output;
-  clay_str_init(&output);
-  int exit_code = -1;
-  int output_truncated = 0;
+  clay_commands_checkpoint(commands, invocation);
+
   char *workspace_dir = clay_term_cwd();
   char *scratch_dir = clay_chat_scratch_dir(commands->chat);
   size_t readonly_mount_count = 0;
@@ -452,29 +507,201 @@ static ClayJson *shell_exec_tool(const ClayJson *arguments, void *userdata) {
       .use_integrated_shell = integrated_shell,
       .readonly_mounts = (const char *const *)readonly_mounts,
       .readonly_mount_count = readonly_mount_count,
+      .cwd = sandbox_cwd,
   };
   ClayExecOptions options = {0};
   options.timeout_seconds = timeout_seconds;
+  options.cwd = host_cwd;
   ClayExecResult exec = {0};
-  int rc = clay_sandbox_exec(&sandbox, invocation.data, &output,
+  ClayStr segment;
+  clay_str_init(&segment);
+  int rc = clay_sandbox_exec(&sandbox, invocation, &segment,
                              CLAY_SHELL_CAPTURE_LIMIT, &options, &exec);
-  exit_code = exec.exit_code;
-  output_truncated = exec.output_truncated;
+  step.exit_code = exec.exit_code;
+  step.timed_out = exec.timed_out;
+  if (rc != 0) step.status = SHELL_STEP_FAILED_START;
+  strip_terminal_escapes(&segment);
+  clay_str_push_n(output, segment.data, segment.len);
+  clay_str_free(&segment);
   free(workspace_dir);
   free(scratch_dir);
   for (size_t i = 0; i < readonly_mount_count; i++) free(readonly_mounts[i]);
   free(readonly_mounts);
-  strip_terminal_escapes(&output);
-  clay_json_object_set(result, "command", clay_json_string(invocation.data));
-  clay_json_object_set(result, "ok", clay_json_bool(rc == 0 && exit_code == 0));
+  return step;
+}
+
+static ClayJson *shell_exec_tool(const ClayJson *arguments, void *userdata) {
+  ClayCommands *commands = userdata;
+  /* A command can change anything; parallel subagents take turns. */
+  pthread_mutex_lock(&commands->tool_lock);
+  ClayJson *commands_arg = clay_json_object_get(arguments, "commands");
+  const char *command =
+      clay_json_string_value(clay_json_object_get(arguments, "command"));
+  const char *args =
+      clay_json_string_value(clay_json_object_get(arguments, "args"));
+  int batch = commands_arg && clay_json_type(commands_arg) == CLAY_JSON_ARRAY;
+  ClayJson *result = clay_json_object();
+
+  if (batch && (*command || *args)) {
+    clay_json_object_set(result, "ok", clay_json_bool(0));
+    clay_json_object_set(result, "error",
+                         clay_json_string("commands cannot be combined with command/args"));
+    pthread_mutex_unlock(&commands->tool_lock);
+    return result;
+  }
+  size_t batch_count = batch ? clay_json_array_count(commands_arg) : 0;
+  if (!batch && (!*command || blank_command(command))) {
+    clay_json_free(result);
+    result = blank_command_result();
+    pthread_mutex_unlock(&commands->tool_lock);
+    return result;
+  }
+  if (batch && batch_count == 0) {
+    clay_json_object_set(result, "ok", clay_json_bool(0));
+    clay_json_object_set(result, "error",
+                         clay_json_string("commands must not be empty"));
+    pthread_mutex_unlock(&commands->tool_lock);
+    return result;
+  }
+
+  const char *cwd_arg =
+      clay_json_string_value(clay_json_object_get(arguments, "cwd"));
+  char *host_cwd = NULL, *sandbox_cwd = NULL;
+  const char *cwd_error = NULL;
+  if (resolve_shell_cwd(commands, cwd_arg, &host_cwd, &sandbox_cwd,
+                        &cwd_error) != 0) {
+    clay_json_object_set(result, "ok", clay_json_bool(0));
+    clay_json_object_set(result, "error", clay_json_string(cwd_error));
+    pthread_mutex_unlock(&commands->tool_lock);
+    return result;
+  }
+
+  int timeout_seconds =
+      (int)clay_json_number_value(clay_json_object_get(arguments, "timeout_seconds"));
+  int continue_on_error =
+      clay_json_bool_value(clay_json_object_get(arguments, "continue_on_error"));
+  ClayStr output;
+  clay_str_init(&output);
+  ClayStr commands_label;
+  clay_str_init(&commands_label);
+  ClayJson *invocations = clay_json_array();
+  if (batch) {
+    for (size_t i = 0; i < batch_count; i++) {
+      const char *text =
+          clay_json_string_value(clay_json_array_get(commands_arg, i));
+      if (!text || !*text || blank_command(text)) {
+        clay_json_free(invocations);
+        clay_str_free(&output);
+        clay_str_free(&commands_label);
+        free(host_cwd);
+        free(sandbox_cwd);
+        clay_json_object_set(result, "ok", clay_json_bool(0));
+        clay_json_object_set(result, "error",
+                             clay_json_string("each command must be a non-empty string"));
+        pthread_mutex_unlock(&commands->tool_lock);
+        return result;
+      }
+      clay_json_array_push(invocations, clay_json_string(text));
+      if (i) clay_str_push(&commands_label, "\n---\n");
+      clay_str_push(&commands_label, text);
+    }
+  } else {
+    ClayStr invocation;
+    clay_str_init(&invocation);
+    clay_str_push(&invocation, command);
+    if (*args) clay_str_printf(&invocation, " %s", args);
+    clay_json_array_push(invocations, clay_json_string(invocation.data));
+    clay_str_push(&commands_label, invocation.data);
+    clay_str_free(&invocation);
+  }
+
+  int ok = 1;
+  int any_timed_out = 0;
+  int failed_start = 0;
+  int exit_code = 0;
+  const char *error = NULL;
+  ClayJson *per_command = clay_json_array();
+  size_t ran = 0;
+  for (size_t i = 0; i < batch_count || (!batch && i == 0); i++) {
+    const char *invocation =
+        clay_json_string_value(clay_json_array_get(invocations, i));
+    ClayStr segment;
+    clay_str_init(&segment);
+    ShellStep step = run_shell_step(commands, invocation, timeout_seconds,
+                                    host_cwd, sandbox_cwd, &segment);
+    /* run_shell_step appends into `segment`; move it into the combined buffer
+       with an explicit segment header so results stay readable. */
+    ClayStr prefixed;
+    clay_str_init(&prefixed);
+    if (batch) clay_str_printf(&prefixed, "[%zu] %s\n", i + 1, invocation);
+    clay_str_push_n(&prefixed, segment.data, segment.len);
+    clay_str_push_n(&output, prefixed.data, prefixed.len);
+    clay_str_free(&prefixed);
+    clay_str_free(&segment);
+
+    ClayJson *entry = clay_json_object();
+    clay_json_object_set(entry, "command", clay_json_string(invocation));
+    clay_json_object_set(entry, "exit_code", clay_json_number(step.exit_code));
+    if (step.status == SHELL_STEP_DENIED || step.status == SHELL_STEP_PLAN_BLOCKED) {
+      /* Preserve the established denial/plan-block result for the model. */
+      error = clay_json_string_value(clay_json_object_get(step.denial, "error"));
+      ok = 0;
+      clay_str_free(&segment);
+      clay_str_free(&prefixed);
+      clay_str_free(&output);
+      clay_str_free(&commands_label);
+      clay_json_free(invocations);
+      free(host_cwd);
+      free(sandbox_cwd);
+      if (batch) {
+        clay_json_free(entry);
+        clay_json_array_push(per_command, step.denial);
+        clay_json_object_set(result, "command", clay_json_string(commands_label.data));
+        clay_json_object_set(result, "ok", clay_json_bool(0));
+        clay_json_object_set(result, "error", clay_json_string(error));
+        clay_json_object_set(result, "results", per_command);
+        clay_json_object_set(result, "output", clay_json_string(""));
+        clay_json_object_set(result, "output_truncated", clay_json_bool(0));
+        clay_json_object_set(result, "commands_run", clay_json_number(ran));
+        pthread_mutex_unlock(&commands->tool_lock);
+        return result;
+      }
+      clay_json_free(entry);
+      clay_json_free(result);
+      clay_json_free(per_command);
+      pthread_mutex_unlock(&commands->tool_lock);
+      return step.denial;
+    }
+    if (step.status == SHELL_STEP_FAILED_START) {
+      error = "failed to start command";
+      failed_start = 1;
+      clay_json_object_set(entry, "error", clay_json_string(error));
+    }
+    if (step.timed_out) {
+      any_timed_out = 1;
+      error = "timed out and was killed; raise timeout_seconds for a slow one-shot command, or use task_run";
+      clay_json_object_set(entry, "error", clay_json_string(error));
+    }
+    if (step.exit_code != 0 || step.status == SHELL_STEP_FAILED_START) ok = 0;
+    ran++;
+    exit_code = step.exit_code;
+    clay_json_array_push(per_command, entry);
+    if (!continue_on_error && (step.exit_code != 0 || step.status != SHELL_STEP_RAN)) break;
+  }
+
+  clay_json_object_set(result, "command", clay_json_string(commands_label.data));
+  clay_json_object_set(result, "ok", clay_json_bool(ok));
   clay_json_object_set(result, "exit_code", clay_json_number(exit_code));
+  clay_json_object_set(result, "commands_run", clay_json_number(ran));
+  if (batch) clay_json_object_set(result, "results", per_command);
+  else clay_json_free(per_command);
+
   if (output.len > CLAY_SHELL_OUTPUT_LIMIT) {
     char *scratch_path =
         clay_chat_dump_scratch(commands->chat, "shell", output.data);
     ClayStr preview;
-    /* A failed command's first error is at the top, so both ends stay. */
     clay_commands_clip_output(output.data, CLAY_SHELL_OUTPUT_LIMIT,
-                              exit_code != 0, &preview);
+                              !ok, &preview);
     if (scratch_path)
       clay_str_printf(&preview, "\n... (%zu bytes total, full output at %s)",
                       output.len, scratch_path);
@@ -489,23 +716,20 @@ static ClayJson *shell_exec_tool(const ClayJson *arguments, void *userdata) {
     free(scratch_path);
   } else {
     clay_json_object_set(result, "output", clay_json_string(output.data));
-    clay_json_object_set(result, "output_truncated",
-                         clay_json_bool(output_truncated));
+    clay_json_object_set(result, "output_truncated", clay_json_bool(0));
   }
-  if (rc != 0)
+  if (error) clay_json_object_set(result, "error", clay_json_string(error));
+  if (any_timed_out)
+    clay_json_object_set(result, "timed_out", clay_json_bool(1));
+  if (failed_start && !error)
     clay_json_object_set(result, "error",
                          clay_json_string("failed to start command"));
-  if (exec.timed_out) {
-    clay_json_object_set(result, "timed_out", clay_json_bool(1));
-    clay_json_object_set(
-        result, "error",
-        clay_json_string("timed out and was killed; the output above is what "
-                         "it produced first. Raise timeout_seconds for a slow "
-                         "one-shot command, or start a long-running one with "
-                         "task_run instead."));
-  }
+
   clay_str_free(&output);
-  clay_str_free(&invocation);
+  clay_str_free(&commands_label);
+  clay_json_free(invocations);
+  free(host_cwd);
+  free(sandbox_cwd);
   pthread_mutex_unlock(&commands->tool_lock);
   return result;
 }
@@ -1001,12 +1225,30 @@ static ClayJson *shell_exec_schema(void) {
   ClayJson *command = clay_json_object();
   clay_json_object_set(command, "type", clay_json_string("string"));
   clay_json_object_set(command, "description",
-                       clay_json_string("Program or shell command to run."));
+                       clay_json_string("Program or shell command. Exclusive with commands."));
   ClayJson *args = clay_json_object();
   clay_json_object_set(args, "type", clay_json_string("string"));
   clay_json_object_set(
       args, "description",
       clay_json_string("Optional command arguments, including shell quoting."));
+  ClayJson *commands = clay_json_object();
+  ClayJson *item = clay_json_object();
+  clay_json_object_set(item, "type", clay_json_string("string"));
+  clay_json_object_set(commands, "type", clay_json_string("array"));
+  clay_json_object_set(commands, "items", item);
+  clay_json_object_set(
+      commands, "description",
+      clay_json_string("Commands to run in order; each gets its own output and check. Exclusive with command/args."));
+  ClayJson *cwd = clay_json_object();
+  clay_json_object_set(cwd, "type", clay_json_string("string"));
+  clay_json_object_set(
+      cwd, "description",
+      clay_json_string("Working directory relative to workspace, or \"scratch\". Stays inside workspace."));
+  ClayJson *continue_on_error = clay_json_object();
+  clay_json_object_set(continue_on_error, "type", clay_json_string("boolean"));
+  clay_json_object_set(
+      continue_on_error, "description",
+      clay_json_string("With commands: keep running after a failure (default false)."));
   ClayJson *timeout = clay_json_object();
   clay_json_object_set(timeout, "type", clay_json_string("number"));
   clay_json_object_set(
@@ -1016,13 +1258,13 @@ static ClayJson *shell_exec_schema(void) {
   ClayJson *properties = clay_json_object();
   clay_json_object_set(properties, "command", command);
   clay_json_object_set(properties, "args", args);
+  clay_json_object_set(properties, "commands", commands);
+  clay_json_object_set(properties, "cwd", cwd);
+  clay_json_object_set(properties, "continue_on_error", continue_on_error);
   clay_json_object_set(properties, "timeout_seconds", timeout);
-  ClayJson *required = clay_json_array();
-  clay_json_array_push(required, clay_json_string("command"));
   ClayJson *schema = clay_json_object();
   clay_json_object_set(schema, "type", clay_json_string("object"));
   clay_json_object_set(schema, "properties", properties);
-  clay_json_object_set(schema, "required", required);
   clay_json_object_set(schema, "additionalProperties", clay_json_bool(0));
   return schema;
 }

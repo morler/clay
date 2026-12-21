@@ -25,6 +25,9 @@ typedef struct {
     int use_integrated_shell;
     const char *const *readonly_mounts;
     size_t readonly_mount_count;
+    /* Optional cwd inside the sandbox: relative to /workspace, or "/scratch".
+       NULL keeps the default /workspace. */
+    const char *cwd;
     ClaySandboxNamespaces *shared; /* optional; see above */
 } ClaySandboxConfig;
 

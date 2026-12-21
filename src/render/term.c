@@ -290,7 +290,8 @@ int clay_term_shell_exec_input(const char *command, ClayStr *output,
   startup.hStdError = write_handle;
   PROCESS_INFORMATION process = {0};
   BOOL started = CreateProcessA(NULL, invocation.data, NULL, NULL, TRUE, 0,
-                                NULL, NULL, &startup, &process);
+                                NULL, (options && options->cwd) ? options->cwd : NULL,
+                                &startup, &process);
   clay_str_free(&invocation);
   CloseHandle(write_handle);
   if (!started) {
@@ -421,6 +422,10 @@ int clay_term_shell_exec_input(const char *command, ClayStr *output,
   }
   if (pid == 0) {
     setpgid(0, 0);
+    if (options && options->cwd && chdir(options->cwd) != 0) {
+      fprintf(stderr, "clay: cannot enter working directory: %s\n", options->cwd);
+      _exit(126);
+    }
     if (input_fd >= 0) {
       if (input_fd == STDIN_FILENO) {
         if (fcntl(STDIN_FILENO, F_SETFD, 0) < 0) _exit(126);

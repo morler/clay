@@ -36,6 +36,9 @@ typedef struct {
     void (*on_output)(const char *data, size_t len, void *user_data);
     void *user_data;
     int preserve_output_nul; /* preserve NUL in capture and on_output */
+    /* Optional working directory for the child process (POSIX chdir before
+       exec, Windows lpCurrentDirectory). NULL inherits the caller's cwd. */
+    const char *cwd;
 } ClayExecOptions;
 
 typedef struct {

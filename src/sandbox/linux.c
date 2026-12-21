@@ -446,6 +446,13 @@ static void run_child(const ClaySandboxConfig *config, const char *command, int 
         _exit(126);
     }
 
+    if (config->cwd && *config->cwd) {
+        if (config->cwd[0] == '/' ? chdir(config->cwd) != 0
+                                  : chdir("/workspace") != 0 || chdir(config->cwd) != 0) {
+            fprintf(stderr, "clay: sandbox chdir %s failed: %s\n", config->cwd, strerror(errno));
+            _exit(126);
+        }
+    }
     pid_t pid = fork();
     if (pid < 0) {
         fprintf(stderr, "clay: sandbox fork failed: %s\n", strerror(errno));

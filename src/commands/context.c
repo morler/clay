@@ -1828,13 +1828,16 @@ int clay_commands_run_completion(ClayCommands *commands, ClayJson *messages,
     clay_openai_set_openrouter_max_reasoning(client);
   else
     clay_openai_set_reasoning_effort(client, effort);
-  if (strcmp(provider->type->id, "openai") == 0) {
+  /* Every provider on the OpenAI-compatible path accepts the same request
+     body, so send the stable cache key for all of them. Grok has its own
+     conversation header and Codex sets its own key; neither reaches here.
+     A custom endpoint may reject unknown body fields, so leave it alone. */
+  if (strcmp(provider->type->id, "custom") != 0)
     clay_openai_set_prompt_cache_key(client, cache_key);
-    if (strcmp(provider->config->base_url, provider->type->default_base_url) == 0)
-      clay_openai_set_output_limit(client, clay_config_max_output_tokens(),
-                                   clay_config_context_window());
-  } else if (strcmp(provider->type->id, "grok") == 0)
-    clay_openai_set_extra_header(client, "x-grok-conv-id", cache_key);
+  if (strcmp(provider->type->id, "openai") == 0 &&
+      strcmp(provider->config->base_url, provider->type->default_base_url) == 0)
+    clay_openai_set_output_limit(client, clay_config_max_output_tokens(),
+                                 clay_config_context_window());
   rc = clay_openai_run(client, messages, tool_list, tool_count, max_rounds,
                        callbacks);
   clay_openai_destroy(client);

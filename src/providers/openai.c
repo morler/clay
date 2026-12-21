@@ -337,6 +337,11 @@ void clay_openai_usage_from_json(const ClayJson *usage, ClayTokenUsage *out) {
   if (!out->cached_input_tokens_known)
     out->cached_input_tokens_known = usage_number(
         usage, "cached_tokens", &out->cached_input_tokens);
+  if (!out->cached_input_tokens_known)
+    out->cached_input_tokens_known = usage_number(
+        usage, "cache_read_input_tokens", &out->cached_input_tokens);
+  /* cache_creation_input_tokens is a write, not a read: it does not belong
+     in cached_input_tokens, so do not fold it into the cache-hit number. */
 }
 
 /* One tool call as it accumulates across streamed deltas: the API sends

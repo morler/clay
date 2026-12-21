@@ -20,6 +20,7 @@ static int calls, legacy, detailed, refresh_first, sse_mode, tokens, tool_calls;
 static const char *event;
 static int transport_after_sse, executed, two_rounds, codex_rounds, order, refresh_fails;
 static int usage_reports;
+static int check_cache_key;
 static ClayTokenUsage last_usage;
 static void count_usage(const ClayTokenUsage *usage, void *userdata) {
   (void)userdata; usage_reports++; last_usage = *usage;
@@ -30,6 +31,21 @@ static ClayJson *execute_tool(const ClayJson *args, void *userdata) {
 static ClayOpenAIErrorKind expected;
 int __wrap_clay_http_request(const ClayHttpRequest *req, ClayHttpResponse *r) {
   memset(r, 0, sizeof(*r)); calls++; fake_time += elapsed_per_request;
+  if (check_cache_key) {
+    ClayJson *request = clay_json_parse(req->body, NULL);
+    assert(request);
+    ClayJson *root = request;
+    /* Chat messages stay byte-for-byte untouched: the key lives at the root. */
+    assert(strcmp(clay_json_string_value(clay_json_object_get(root, "prompt_cache_key")),
+                  "stable-chat-id") == 0);
+    ClayJson *messages_json = clay_json_object_get(root, "messages");
+    assert(clay_json_array_count(messages_json) == 1);
+    ClayJson *first = clay_json_array_get(messages_json, 0);
+    assert(strcmp(clay_json_string_value(clay_json_object_get(first, "content")),
+                  "unchanged history") == 0);
+    assert(!clay_json_object_get(first, "prompt_cache_key"));
+    clay_json_free(request);
+  }
   if (cancel_request) { assert(req->should_abort(req->abort_userdata)); return -1; }
   if (refresh_first && calls == 3 && strstr(req->url, "cli-chat-proxy.grok.com")) {
     assert(req->header_count >= 2 && strstr(req->headers[0].value, "new-secret"));
@@ -365,5 +381,40 @@ int main(void) {
   assert(clay_grok_run(grok,messages,NULL,0,1,&cb)==-1);
   assert(calls==2 && legacy==1 && detailed==1);
   clay_grok_destroy(grok); clay_json_free(messages);
+
+  /* The cache key lives at the request root; history is never annotated. */
+  ClayJson *cache_messages = clay_json_array();
+  clay_json_array_push(cache_messages,
+                       clay_openai_message("user", "unchanged history"));
+  ClayOpenAICallbacks cache_cb = {0};
+  ClayOpenAI *cache_client = clay_openai_create("http://localhost/v1",
+                                                "secret", "model");
+  assert(cache_client);
+  clay_openai_set_prompt_cache_key(cache_client, "stable-chat-id");
+  reset(200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        CLAY_OPENAI_ERROR_OTHER);
+  sse_mode = 1;
+  check_cache_key = 1;
+  assert(clay_openai_run(cache_client, cache_messages, NULL, 0, 1, &cache_cb) == 0);
+  check_cache_key = 0;
+  assert(calls == 1);
+  clay_openai_destroy(cache_client);
+  clay_json_free(cache_messages);
+
+  /* A provider that passes through Anthropic-style read fields still gets a
+     cache-hit number; creation tokens are a write and stay out of it. */
+  {
+    ClayJson *usage = clay_json_parse(
+        "{\"input_tokens\":50,\"output_tokens\":3,"
+        "\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":10}",
+        NULL);
+    assert(usage);
+    ClayTokenUsage parsed;
+    clay_openai_usage_from_json(usage, &parsed);
+    assert(parsed.input_tokens == 50 && parsed.output_tokens == 3);
+    assert(parsed.cached_input_tokens_known && parsed.cached_input_tokens == 30);
+    clay_json_free(usage);
+  }
+
   puts("provider error tests passed"); return 0;
 }
